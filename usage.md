@@ -25,7 +25,7 @@
 - 添加/编辑用户：
   - 用户名(必填)
   - 用户类型：只能选择captcha
-  - tokenid(非必填)：用于自动处理图形验证码，通过[我的网站](https://shop.janiquiz.dpdns.org)或者[我的咸鱼主页](https://m.tb.cn/h.7YjEhOz?tk=2VRJfsPwg93)获取
+  - tokenid(非必填)：用于自动处理图形验证码，通过~~[我的网站](https://shop.janiquiz.dpdns.org)或者~~[我的咸鱼主页](https://m.tb.cn/h.7YjEhOz?tk=2VRJfsPwg93)获取
   - 用户登录(必填)：
     - **手动输入cookies**（目前主要方式）：输入 User-Agent、ibex 与抓包得到的 cookies；WebUI 在「登录 → 手动填写 Cookies」中，内置字符串转 JSON 的转换器
     - 手机验证码登录：输入手机号获取验证码登录，成功后会保存设备信息用于后续登录（受风控策略影响，成功率不稳定）
