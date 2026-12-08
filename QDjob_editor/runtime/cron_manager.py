@@ -8,7 +8,7 @@
 import os
 import re
 
-import web_config as wc
+from core import web_config as wc
 
 DEFAULT_CRON = "0 12 * * *"
 

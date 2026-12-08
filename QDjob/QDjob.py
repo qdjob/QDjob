@@ -12,7 +12,7 @@ from push import *
 from logger import LoggerManager
 from logger import DEFAULT_LOG_RETENTION
 
-__version__ = 'v1.4.4'
+__version__ = 'v1.4.5'
 
 # 配置常量
 CONFIG_FILE = 'config.json'
@@ -1485,8 +1485,8 @@ class QidianClient:
             return {'status': 'error', 'error': str(e), 'msg': '任务异常，请检查日志'}
 
 
-    def get_chapters(self, bookid: str) -> dict:
-        """获取章节列表"""
+    def _get_chapters_wxapp(self, bookid: str) -> dict:
+        """从小程序接口获取章节列表（无需登录态）"""
         url = f'https://wxapp.qidian.com/api/book/categoryV2?bookId={bookid}'
         headers = {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/89.0.4389.90 Safari/537.36',
@@ -1509,12 +1509,25 @@ class QidianClient:
             volumelist = result.get('data', {}).get('vs')
             chapterlist = []
             for volume in volumelist: 
+                # vS=1 表示卷本身是 VIP 卷（与安卓章节列表的 V 字段一致），
+                # VIP 卷里既可能有收费章节，也可能有免费章节，因此要单独记录。
+                raw_vs = volume.get('vS')
+                is_vip_volume = raw_vs in (1, '1')
                 for chapter in volume.get('cs', []):
+                    raw_ss = chapter.get('sS')
+                    if raw_ss in (0, '0'):
+                        is_paid = True   # 收费章节
+                    elif raw_ss in (1, '1'):
+                        is_paid = False  # 免费章节（可能是普通免费，也可能是 VIP 卷中的免费章节）
+                    else:
+                        is_paid = None
                     chapterlist.append({
                         'chapterid': chapter.get('id'),
                         'chapterName': chapter.get('cN'),
                         'postTime': chapter.get('uT'),
                         'chapterWordscount': chapter.get('cnt'),
+                        'isVip': is_vip_volume,
+                        'isPaid': is_paid,
                     })
             return chapterlist
         except requests.exceptions.Timeout as e:
@@ -1524,6 +1537,102 @@ class QidianClient:
             logger.error(f"获取章节列表异常: {e}")
             return []
         
+    def get_chapters(self, bookid: str) -> dict:
+        """获取章节列表：优先小程序接口，失败时回退安卓端接口"""
+        chapters = self._get_chapters_wxapp(bookid)
+        if chapters:
+            return chapters
+        logger.warning(f"小程序章节接口获取失败，尝试安卓端章节接口（书籍[{bookid}]）")
+        return self.get_chapters_android(bookid)
+
+    def get_chapters_android(self, bookid: str) -> dict:
+        """从安卓端接口获取章节列表（需登录态，全量返回）
+
+        注意：query 参数必须使用 camelCase（bookId/timeStamp/...），
+        服务端不识别全小写参数名。
+        """
+        url = 'https://druidv6.if.qidian.com/argus/api/v3/chapterlist/chapterlist'
+        params = {
+            'bookId': str(bookid),
+            'timeStamp': '0',
+            'requestSource': '0',
+            'md5Signature': '',
+            'extendchapterIds': '',
+        }
+        try:
+            result = self._make_qd_request(url, params=params, method='GET')
+            if result.get('is_captcha'):
+                logger.warning("安卓端获取章节列表时触发验证码，已跳过")
+                return []
+            if result.get('Result') != 0 and result.get('Result') != "0":
+                logger.error(f"安卓端获取章节列表失败：{result.get('Message')}")
+                return []
+            raw_chapters = (result.get('Data') or {}).get('Chapters') or []
+            chapters = []
+            for chapter in raw_chapters:
+                chapter_id = chapter.get('C')
+                if chapter_id is None:
+                    continue
+                try:
+                    if int(chapter_id) <= 0:
+                        continue
+                except (TypeError, ValueError):
+                    pass
+                chapters.append({
+                    'chapterid': chapter_id,
+                    'chapterName': chapter.get('N'),
+                    'postTime': chapter.get('T'),
+                    'chapterWordscount': chapter.get('W'),
+                    # 安卓章节列表的 V=1 表示 VIP 卷（vipStatus），
+                    # 但无法区分 VIP 卷中的收费/免费章节（需要小程序 sS）。
+                    'isVip': chapter.get('V') in (1, '1'),
+                    'isPaid': None,
+                })
+            logger.info(f"安卓端获取章节列表成功，书籍[{bookid}]共 {len(chapters)} 章")
+            return chapters
+        except QidianTimeoutError:
+            raise
+        except Exception as e:
+            logger.error(f"安卓端获取章节列表异常: {e}")
+            return []
+
+    def get_unbought_chapters(self, bookid: str) -> Optional[set]:
+        """获取书籍当前未购买的章节ID集合（安卓端接口，需登录态）。
+
+        该接口返回的是「尚未购买」的付费章节；配合小程序 sS 字段（区分免费/付费），
+        即可反推出已购买的付费章节。返回 None 表示获取失败（与「没有未购买章节」区分）。
+        """
+        url = 'https://druidv6.if.qidian.com/argus/api/v2/subscription/getunboughtchapterlist'
+        data = {
+            'bookId': str(bookid),
+            'pageSize': '99999',
+            'pageIndex': '1',
+        }
+        try:
+            result = self._make_qd_request(url, data=data, method='POST')
+            if result.get('is_captcha'):
+                logger.warning("获取未购买章节时触发验证码，已跳过")
+                return None
+            if result.get('Result') != 0 and result.get('Result') != "0":
+                logger.error(f"获取未购买章节失败：{result.get('Message') or result.get('msg') or result}")
+                return None
+            res_data = result.get('Data')
+            if res_data is None:
+                logger.error("获取未购买章节失败：响应中缺少 Data")
+                return None
+            unbought = set()
+            for chapter in res_data.get('Chapter') or []:
+                cid = chapter.get('CId')
+                if cid is not None:
+                    unbought.add(str(cid))
+            logger.info(f"书籍[{bookid}]未购买章节数：{len(unbought)}")
+            return unbought
+        except QidianTimeoutError:
+            raise
+        except Exception as e:
+            logger.error(f"获取未购买章节异常: {e}")
+            return None
+
     def do_readtime_report(self, chapter_Info: dict):
         """上报阅读时长"""
         chapterreadtimeinfo = json.dumps(chapter_Info, separators=(',', ':'))
@@ -2119,8 +2228,55 @@ class QidianClient:
                 logger.error(f"获取书籍[{book_id}]章节列表失败")
                 return {'status': 'failed', 'msg': '章节列表为空'}
 
-            total_chapters = len(chapters)
-            logger.info(f"书籍[{book_id}]共有 {total_chapters} 章")
+            logger.info(f"书籍[{book_id}]共有 {len(chapters)} 章")
+
+            # 3.1 获取未购买章节，构造可上报章节池：
+            #     可上报 = 全部章节 - 未购买收费章节
+            #     免费章节天然不在未购买列表中；已购收费章节也不在；未购收费章节会被排除。
+            #     这样无论章节列表来自小程序还是安卓回退，过滤规则都一致。
+            #     chapterVip 在生成记录时按 isVip（APP 的 V / 小程序的 vS）单独设置。
+            unbought_chapters = self.get_unbought_chapters(book_id)
+            if unbought_chapters is None:
+                logger.error(f"书籍[{book_id}]未购买章节获取失败，为避免上报未购买章节，本次任务取消")
+                return {'status': 'failed', 'msg': '获取未购买章节失败，已取消上报'}
+
+            reportable_chapters = []
+            free_count = 0
+            purchased_paid_count = 0
+            unknown_paid_count = 0
+            unbought_in_list = 0
+            for chapter in chapters:
+                chapter_id = chapter.get('chapterid')
+                if chapter_id is None:
+                    continue
+                try:
+                    if int(chapter_id) <= 0:
+                        # 版权信息、卷首等特殊章节，上报无意义
+                        continue
+                except (TypeError, ValueError):
+                    pass
+                if str(chapter_id) in unbought_chapters:
+                    unbought_in_list += 1
+                    continue
+                reportable_chapters.append(chapter)
+                is_paid = chapter.get('isPaid')
+                if is_paid is False:
+                    free_count += 1
+                elif is_paid is True:
+                    purchased_paid_count += 1
+                else:
+                    # 安卓回退的章节列表没有 sS，但“不在未购买列表”已足以判定可上报
+                    unknown_paid_count += 1
+
+            total_chapters = len(reportable_chapters)
+            logger.info(
+                f"书籍[{book_id}]共 {len(chapters)} 章：可上报 {total_chapters} 章"
+                f"（免费 {free_count} 章，已购收费 {purchased_paid_count} 章，收费状态未知 {unknown_paid_count} 章），"
+                f"排除未购收费 {unbought_in_list} 章（接口共返回 {len(unbought_chapters)} 个未购章节）"
+            )
+            if total_chapters == 0:
+                logger.error(f"书籍[{book_id}]没有可上报的免费或已购收费章节")
+                return {'status': 'failed', 'msg': '没有可上报的免费或已购收费章节'}
 
             # 4. 随机生成阅读时长（分钟），累加直到达到或超过总时长
             durations = []
@@ -2135,13 +2291,16 @@ class QidianClient:
 
             # 5. 检查章节数量是否足够
             if total_chapters < N:
-                logger.error(f"书籍[{book_id}]章节数不足（需要 {N} 章，实际 {total_chapters} 章）")
-                return {'status': 'failed', 'msg': '章节数不足'}
+                logger.error(f"书籍[{book_id}]可上报章节数不足（需要 {N} 章，实际 {total_chapters} 章）")
+                return {'status': 'failed', 'msg': '可上报章节数不足'}
 
-            # 6. 随机选取连续 N 章
+            # 6. 在可上报章节池中随机选取连续 N 章
             start_idx = random.randint(0, total_chapters - N)
-            selected_chapters = chapters[start_idx:start_idx + N]
-            logger.info(f"选取章节范围: {start_idx+1} ~ {start_idx+N}")
+            selected_chapters = reportable_chapters[start_idx:start_idx + N]
+            logger.info(
+                f"选取章节: {selected_chapters[0]['chapterid']} ~ {selected_chapters[-1]['chapterid']}"
+                f"（可上报列表第 {start_idx+1} ~ {start_idx+N} 章）"
+            )
 
             # 7. 生成时间戳（毫秒），最后一章结束时间为当前时间减去随机偏移（1~5秒）
             now_ms = int(time.time() * 1000)
@@ -2155,6 +2314,11 @@ class QidianClient:
             for idx, ch in enumerate(reversed(selected_chapters)):
                 read_ms = durations[N - 1 - idx] * 60 * 1000  # 对应时长的毫秒数
                 start_ts = current_end - read_ms
+                # chapterVip 对应章节是否属于 VIP（vipStatus），
+                # VIP 卷中的免费章节同样属于 VIP 章节，因此按 isVip 而不是 isPaid 取值。
+                is_vip = ch.get('isVip')
+                if is_vip is None:
+                    is_vip = ch.get('isPaid') is True
                 # 构建单条阅读数据
                 read_data = {
                     "readTime": read_ms,
@@ -2163,7 +2327,7 @@ class QidianClient:
                     "startTime": start_ts,
                     "endTime": current_end,
                     "bookType": 1,
-                    "chapterVip": 1,
+                    "chapterVip": 1 if is_vip else 0,
                     "scrollMode": 1,
                     "unlockStatus": -100,
                     "unlockReason": -100,
@@ -2189,6 +2353,9 @@ class QidianClient:
                 logger.error("阅读时长上报失败")
                 return {'status': 'failed', 'msg': '阅读时长上报失败'}
 
+        except QidianTimeoutError as e:
+            logger.error(f"阅读时长上报任务接口超时: {e}")
+            return {'status': 'timeout', 'msg': str(e)}
         except Exception as e:
             logger.error(f"阅读时长上报任务异常: {e}")
             return {'status': 'error', 'error': str(e), 'msg': '任务异常，请查看日志'}

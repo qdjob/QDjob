@@ -50,6 +50,8 @@
 7. **网页版配置编辑器（WebUI，推荐）**
     - 网页版：`QDjob_editor_web.exe`（单文件），浏览器访问，适合 Docker 与远程/手机配置，默认端口 `33989`
     - 网页版支持：概览（全局配置/访问口令）、用户管理（含「从 HAR 导入」一键建号）、真实设备（含抓包 curl 导入）、任务执行（手动执行 + 定时方案）、日志查看、关于
+    - 后台常驻增强：单实例防多开、托盘图标丢失自动恢复、HTTP 服务看门狗、页面静态资源内存化（长时间运行不丢 CSS），并新增 `logs/webui.log` 运行日志
+    - 在线更新：侧边栏「更新」页检查 GitHub Release，自动测速选择镜像，下载校验后替换程序并重启；Docker 容器内也可直接更新
     - **桌面版 GUI**：`QDjob_editor.exe` / `GUI.py` 自 **v1.4.3** 起不再维护，功能不再更新，仅保留历史代码，请使用 WebUI。
 
 ## 项目架构
@@ -68,20 +70,33 @@
 │   ├── 🐍 enctrypt_qidian.py    # 核心加密模块(不公开，避免项目寄掉)
 │   └── 🐍 QDjob.py              # QDjob主体模块
 └── 📂 QDjob_editor              # 配置编辑器（WebUI）
-    ├── 🐍 GUI.py                # 旧版桌面 GUI（自 v1.4.3 起不再维护）
     ├── 🐍 webui.py              # 网页版(WebUI)启动入口
-    ├── 🐍 web_editor.py         # 网页版路由与API
-    ├── 🐍 web_service.py        # 网页版业务复用层
-    ├── 🐍 device_manager.py     # 真实设备档案与版本表管理
-    ├── 🐍 scheduler.py          # 定时调度(进程内)
-    ├── 🐍 run_manager.py        # 手动执行与日志读取
+    ├── 🐍 GUI.py                # 旧版桌面 GUI（自 v1.4.3 起不再维护）
+    ├── 📂 core                  # 配置/登录/加密/设备/日志等基础模块
+    │   ├── 🐍 web_config.py
+    │   ├── 🐍 device_manager.py
+    │   ├── 🐍 Login.py          # 登录协议模块(不公开，避免被针对)
+    │   ├── 🐍 enctrypt_qidian.py# 核心加密模块(不公开，避免项目寄掉)
+    │   ├── 🐍 utils.py
+    │   ├── 🐍 logger.py
+    │   └── 🐍 captcha_verifier.py
+    ├── 📂 runtime               # 进程/托盘/调度/服务看门狗
+    │   ├── 🐍 instance.py       # 单实例锁/健康检查/HTTP 服务看门狗
+    │   ├── 🐍 lifecycle.py      # 重启/打开浏览器/环境判断
+    │   ├── 🐍 tray.py           # 系统托盘入口（失败自动重建）
+    │   ├── 🐍 tray_win.py       # Windows 原生托盘（TaskbarCreated 自动恢复）
+    │   ├── 🐍 scheduler.py      # 定时调度(进程内)
+    │   ├── 🐍 run_manager.py    # 手动执行与日志读取
+    │   └── 🐍 webui_log.py      # WebUI 运行日志 logs/webui.log
+    ├── 📂 webapp                # Flask 页面/API/静态资源/在线更新
+    │   ├── 🐍 web_editor.py     # 路由与 API
+    │   ├── 🐍 web_service.py    # 业务复用层
+    │   ├── 🐍 web_auth.py
+    │   ├── 🐍 web_assets.py     # 静态资源/模板内存化（防长时间运行后丢 CSS）
+    │   └── 🐍 update_manager.py # 检查更新/镜像测速/下载替换/重启
     ├── 📂 web_templates         # 网页版页面模板
     ├── 📂 web_static            # 网页版静态资源(css/js)
     ├── 📄 versions.json         # 软件版本表(version/versioncode/sdkversion)
-    ├── 🐍 captcha_verifier.py   # 图形验证码处理模块
-    ├── 🐍 logger.py             # 日志模块
-    ├── 🐍 enctrypt_qidian.py    # 核心加密模块(不公开，避免项目寄掉)
-    ├── 🐍 Login.py              # 登录协议模块(不公开，避免被针对)
     ├── 📄 login_data.json       # 模拟设备信息数据(不公开，避免被针对)
     └── 📂 template              # 旧版 GUI 验证码模板（不再维护）
         └── 📄 template.html     # 图形验证码渲染html
@@ -98,7 +113,7 @@
  * 由于验证码的接口开发难度较大，且需要服务器支持，因此自动处理验证码并不免费，不过你仍然可以选择手动处理验证码。
  * 如何获取tokenid: 
     - [闲鱼](https://m.tb.cn/h.8PO70V1?tk=BkFVT3wYGlo)(推荐)
-    - ~~[我的网站](https://shop.janiquiz.dpdns.org)(发货较慢)~~(已关闭)
+    - [我的网站](https://shop.janiquiz.dpdns.org)(发货较慢)
  * 售后问题请进入下方的TG群组或者邮箱联系
 
 ### 配置日常运行  

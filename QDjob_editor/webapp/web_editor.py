@@ -6,10 +6,13 @@ WebUI Flask 应用：页面路由 + JSON API + 口令鉴权。
 - 鉴权：访问口令（QDJOB_WEBUI_PASSWORD），会话 Cookie + CSRF Token
 """
 
+import hashlib
+import hmac
 import os
 import platform
 import secrets
 import sys
+import time
 
 from flask import (
     Flask,
@@ -22,28 +25,47 @@ from flask import (
 )
 
 import app_info
-import cron_manager
-import device_manager
-import lifecycle
-import run_manager
-import scheduler
-import web_auth
-import web_config as wc
-import web_service
+from core import device_manager
+from core import web_config as wc
+from runtime import cron_manager, instance, lifecycle, run_manager, scheduler, tray
+from webapp import update_manager, web_assets, web_auth, web_service
 
 
-# ==================== 资源路径（兼容开发 / Nuitka）====================
+# ==================== 资源路径（兼容开发 / Nuitka / PyInstaller）====================
 def _resource_dir(name):
+    """定位 web_static / web_templates 目录。
+
+    查找顺序：环境变量覆盖 -> exe/脚本目录 -> 打包解包目录 -> 包根目录
+    （QDjob_editor）-> 当前目录。启动时资源会被读入内存（见 web_assets），
+    因此即使单文件 exe 的临时解包目录后来被系统清理，静态资源与模板仍然可用。
+    """
     candidates = []
-    # 当前可执行文件/脚本所在目录（打包后即 exe 所在目录）
+    override = os.environ.get("QDJOB_RESOURCE_DIR")
+    if override:
+        candidates.append(override)
+    # PyInstaller 解包目录
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(meipass)
+    # 本模块位于 QDjob_editor/webapp/，上一级即项目根目录。
+    # 单文件 exe 运行时该目录是本次解包目录，优先级要高于 exe 所在目录，
+    # 避免旧版 standalone 遗留的 web_static / web_templates 覆盖新版本内置资源。
+    package_dir = os.path.dirname(os.path.abspath(__file__))
+    candidates.append(os.path.dirname(package_dir))
+    candidates.append(package_dir)
     try:
         candidates.append(os.path.dirname(os.path.abspath(sys.argv[0])))
     except Exception:  # noqa: BLE001
         pass
-    # 本模块所在目录（开发环境 / Nuitka onefile 解包目录）
-    candidates.append(os.path.dirname(os.path.abspath(__file__)))
+    if getattr(sys, "frozen", False):
+        candidates.append(os.path.dirname(os.path.abspath(sys.executable)))
     candidates.append(os.getcwd())
+
+    seen = set()
     for directory in candidates:
+        if not directory or directory in seen:
+            continue
+        seen.add(directory)
         path = os.path.join(directory, name)
         if os.path.isdir(path):
             return path
@@ -77,12 +99,37 @@ def create_app(workdir=None, password=None):
     workdir = wc.get_workdir()
     wc.ensure_dirs()
 
+    # 启动时把静态资源与模板读入内存：单文件 exe 的临时解包目录被系统清理后，
+    # 页面仍然能正常加载 CSS/JS，不会退化成「只有文字的裸页面」。
+    static_dir = _resource_dir("web_static")
+    template_dir = _resource_dir("web_templates")
+    static_assets, templates = web_assets.load(static_dir, template_dir)
+    # 资源指纹：版本号相同但重新打包时，浏览器也能拿到新的 CSS/JS
+    digest = hashlib.sha1()
+    for name in sorted(static_assets):
+        digest.update(name.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(static_assets[name])
+    asset_version = f"{app_info.VERSION}-{digest.hexdigest()[:10]}"
+
     app = Flask(
         __name__,
-        template_folder=_resource_dir("web_templates"),
-        static_folder=_resource_dir("web_static"),
-        static_url_path="/static",
+        template_folder=template_dir,
+        static_folder=None,
     )
+    # 磁盘优先（开发时改动即时生效），磁盘文件缺失时回退内存副本
+    app.jinja_env.loader = web_assets.make_loader(template_dir, templates)
+    web_assets.register_static(
+        app,
+        static_assets,
+        static_dir,
+        version=asset_version,
+        immutable=run_manager.is_compiled(),
+    )
+    app.config["STATIC_ASSET_COUNT"] = len(static_assets)
+    app.config["TEMPLATE_COUNT"] = len(templates)
+    app.config["ASSET_VERSION"] = asset_version
+    app.config["STARTED_AT"] = time.time()
     app.config["SECRET_KEY"] = _load_secret_key(workdir)
     # 口令来源优先级：启动参数 > 环境变量 > 口令文件 > 无
     cli_pw = password or ""
@@ -104,10 +151,20 @@ def create_app(workdir=None, password=None):
     app.config["WORKDIR"] = workdir
 
     # -------------------- 鉴权 --------------------
-    PUBLIC_PATHS = {"/login", "/api/auth/login", "/api/auth/status", "/favicon.ico"}
+    PUBLIC_PATHS = {
+        "/login", "/api/auth/login", "/api/auth/status", "/favicon.ico",
+        "/api/health",
+    }
+    CONTROL_PREFIX = "/api/instance/"
 
     def _is_public(path):
         return path in PUBLIC_PATHS or path.startswith("/static/")
+
+    def _control_allowed(path):
+        """本地控制接口（恢复托盘等）：需要状态文件中的随机令牌。"""
+        expected = instance.control_token()
+        supplied = request.headers.get(instance.CONTROL_HEADER) or request.args.get("token", "")
+        return bool(expected) and hmac.compare_digest(str(supplied), str(expected))
 
     def _password_required():
         return app.config["AUTH_SOURCE"] != "none"
@@ -135,6 +192,10 @@ def create_app(workdir=None, password=None):
     @app.before_request
     def _guard():
         path = request.path
+        if path.startswith(CONTROL_PREFIX):
+            if not _control_allowed(path):
+                return jsonify({"ok": False, "message": "控制令牌校验失败", "data": None}), 403
+            return None
         if _is_public(path):
             return None
         if not _authed():
@@ -148,11 +209,20 @@ def create_app(workdir=None, password=None):
                 return jsonify({"ok": False, "message": "CSRF 校验失败，请刷新页面", "data": None}), 403
         return None
 
+    @app.after_request
+    def _no_store_html(response):
+        # 页面 HTML 不缓存：升级后不会继续展示旧页面/旧资源引用
+        if response.mimetype == "text/html":
+            response.headers["Cache-Control"] = "no-store, max-age=0"
+            response.headers["Pragma"] = "no-cache"
+        return response
+
     # -------------------- 模板上下文 --------------------
     @app.context_processor
     def _inject():
         return {
             "version": app_info.VERSION,
+            "asset_version": app.config.get("ASSET_VERSION", app_info.VERSION),
             "author": app_info.AUTHOR,
             "project": app_info.PROJECT,
             "csrf_token": session.get("csrf_token", ""),
@@ -160,7 +230,7 @@ def create_app(workdir=None, password=None):
 
     _register_pages(app, _get_csrf_token, _password_required)
     _register_api(app, _password_required, _verify_password)
-    # 源码运行时启用进程内调度（其它环境由系统计划程序负责）
+    # 定时由 WebUI 进程自身负责（源码/打包/Docker 行为一致）
     scheduler.start_auto_scheduler()
     return app
 
@@ -213,6 +283,11 @@ def _register_pages(app, get_csrf_token, password_required):
     def page_logs():
         _ensure_csrf()
         return render_template("logs.html", active="logs", meta=app_info.meta_dict())
+
+    @app.route("/update")
+    def page_update():
+        _ensure_csrf()
+        return render_template("update.html", active="update", meta=app_info.meta_dict())
 
     @app.route("/devices")
     def page_devices():
@@ -309,6 +384,57 @@ def _register_api(app, password_required, verify_password):
         web_auth.clear_password()
         lifecycle.restart_process()
         return jsonify({"ok": True, "message": "已清除访问口令，程序正在重启...", "data": {"restart": True}})
+
+    # -------------------- 健康检查 / 本机控制 --------------------
+    @app.route("/api/health")
+    def api_health():
+        started = app.config.get("STARTED_AT", time.time())
+        return jsonify({
+            "ok": True,
+            "message": "",
+            "data": {
+                "app": instance.APP_ID,
+                "version": app_info.VERSION,
+                "pid": os.getpid(),
+                "started": started,
+                "uptime": int(time.time() - started),
+                "tray": tray.is_active(),
+                "scheduler": scheduler.SCHEDULER.is_running(),
+                "system": platform.system(),
+            },
+        })
+
+    @app.route("/api/instance/status")
+    def api_instance_status():
+        return jsonify({
+            "ok": True,
+            "message": "",
+            "data": {
+                "app": instance.APP_ID,
+                "version": app_info.VERSION,
+                "pid": os.getpid(),
+                "tray": tray.is_active(),
+            },
+        })
+
+    @app.route("/api/instance/restore", methods=["POST"])
+    def api_instance_restore():
+        requested = tray.restore()
+        return jsonify({
+            "ok": True,
+            "message": "已请求恢复托盘图标" if requested else "托盘当前不可用",
+            "data": {"requested": requested, "tray": tray.is_active()},
+        })
+
+    @app.route("/api/instance/restart", methods=["POST"])
+    def api_instance_restart():
+        # 供「再次启动时选择重启」或运维脚本使用：旧进程会启动新进程后退出
+        lifecycle.restart_process(delay=0.3)
+        return jsonify({
+            "ok": True,
+            "message": "程序正在重启，请稍候刷新页面",
+            "data": {"restart": True, "pid": os.getpid()},
+        })
 
     # -------------------- 元信息 --------------------
     @app.route("/api/meta")
@@ -616,7 +742,10 @@ def _register_api(app, password_required, verify_password):
 
     @app.route("/api/readtime/chapters")
     def api_readtime_chapters():
-        return resp(web_service.do_get_chapters(request.args.get("bookid", "").strip()))
+        return resp(web_service.do_get_chapters(
+            request.args.get("bookid", "").strip(),
+            request.args.get("username", "").strip() or None,
+        ))
 
     @app.route("/api/readtime/build", methods=["POST"])
     def api_readtime_build():
@@ -627,6 +756,7 @@ def _register_api(app, password_required, verify_password):
             min_dur=data.get("min_dur", 5),
             max_dur=data.get("max_dur", 10),
             final_end_str=data.get("final_end", ""),
+            chapter_vips=data.get("chapter_vips"),
         ))
 
     @app.route("/api/readtime/report", methods=["POST"])
@@ -671,6 +801,35 @@ def _register_api(app, password_required, verify_password):
     def api_run_schedule_delete():
         ok, message = scheduler.remove()
         return resp({"ok": ok, "message": message, "data": scheduler.status()})
+
+    # -------------------- 在线更新 --------------------
+    @app.route("/api/update/status")
+    def api_update_status():
+        return resp({"ok": True, "message": "", "data": update_manager.status()})
+
+    @app.route("/api/update/settings", methods=["PUT"])
+    def api_update_settings():
+        try:
+            config = update_manager.save_config(body())
+        except update_manager.UpdateError as e:
+            return resp({"ok": False, "message": str(e), "data": None})
+        return resp({"ok": True, "message": "更新设置已保存", "data": config})
+
+    @app.route("/api/update/check", methods=["POST"])
+    def api_update_check():
+        try:
+            data = update_manager.check_for_update(force=True)
+        except update_manager.UpdateError as e:
+            return resp({"ok": False, "message": str(e), "data": None})
+        return resp({"ok": True, "message": "检查完成", "data": data})
+
+    @app.route("/api/update/start", methods=["POST"])
+    def api_update_start():
+        try:
+            update_manager.start_update()
+        except update_manager.UpdateError as e:
+            return resp({"ok": False, "message": str(e), "data": None})
+        return resp({"ok": True, "message": "已开始下载更新", "data": update_manager.status()})
 
     # -------------------- 日志 --------------------
     @app.route("/api/logs")

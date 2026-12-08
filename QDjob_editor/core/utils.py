@@ -1,7 +1,7 @@
 import re, time
 import requests
-from enctrypt_qidian import *
-from logger import LoggerManager
+from core.enctrypt_qidian import *
+from core.logger import LoggerManager
 
 # 安全获取已配置的logger实例
 try:
@@ -503,6 +503,20 @@ def get_book_detail(user_agent, cookies, ibex, bookid):
         logger.error(f"标记异常: {e}")
         return False
     
+def _get_chapter_paid_flag(chapter):
+    '''解析小程序章节的 sS 字段：1=免费，0=付费，其它/缺失=未知。
+
+    注意：小程序接口不携带 cookies，只能判断章节本身是否免费，
+    不能判断当前账号是否已购买；购买状态需要用 getunbought 接口另行判断。
+    '''
+    raw = chapter.get('sS')
+    if raw in (0, '0'):
+        return True   # 付费章节
+    if raw in (1, '1'):
+        return False  # 免费章节
+    return None
+
+
 def get_chapters(bookid):
     '''从微信的接口获取章节列表'''
     url = f'https://wxapp.qidian.com/api/book/categoryV2?bookId={bookid}'
@@ -512,7 +526,7 @@ def get_chapters(bookid):
     try: 
         response = requests.get(url, headers=headers)
         res_text = response.text
-        logger.info(f"[get_chapters_simple] 获取章节列表: {res_text}")
+        logger.info(f"[get_chapters_simple] 获取章节列表: {res_text[:500]}")
         result = response.json()
         if result.get('code') != 0:
             logger.error(f"[get_chapters_simple] 响应结果错误：{result.get('msg')}")
@@ -523,12 +537,17 @@ def get_chapters(bookid):
         volumelist = result.get('data', {}).get('vs')
         chapterlist = []
         for volume in volumelist: 
+            # vS=1 表示 VIP 卷（与安卓章节列表的 V 字段一致）
+            raw_vs = volume.get('vS')
+            is_vip_volume = raw_vs in (1, '1')
             for chapter in volume.get('cs', []):
                 chapterlist.append({
                     'chapterid': chapter.get('id'),
                     'chapterName': chapter.get('cN'),
                     'postTime': chapter.get('uT'),
                     'chapterWordscount': chapter.get('cnt'),
+                    'isVip': is_vip_volume,
+                    'isPaid': _get_chapter_paid_flag(chapter),
                 })
         return chapterlist
     except Exception as e:
@@ -538,7 +557,11 @@ def get_chapters(bookid):
 
 
 def get_chapters_android_app(user_agent, cookies, ibex, bookid):
-    '''获取章节列表(未调通)'''
+    '''获取章节列表（安卓端接口，需登录态，返回全量原始章节）
+
+    注意：query 参数必须使用 camelCase（bookId/timeStamp/...），
+    服务端不识别全小写参数名。
+    '''
     user_data = solve_user(user_agent, cookies)
     if not user_data: 
         logger.error('无法处理用户数据，请检查Cookies')
@@ -553,16 +576,16 @@ def get_chapters_android_app(user_agent, cookies, ibex, bookid):
     
     url = 'https://druidv6.if.qidian.com/argus/api/v3/chapterlist/chapterlist'
     params = {
-        'bookid': bookid,
-        'timeStamp': 0,
-        'requestSource': 0,
+        'bookId': str(bookid),
+        'timeStamp': '0',
+        'requestSource': '0',
         'md5Signature': '',
         'extendchapterIds': '',
     }
     params_encrypt = {
-        'bookid': bookid,
-        'timeStamp': 0,
-        'requestSource': 0,
+        'bookId': str(bookid),
+        'timeStamp': '0',
+        'requestSource': '0',
         'md5Signature': '',
         'extendchapterIds': '',
     }
@@ -594,9 +617,9 @@ def get_chapters_android_app(user_agent, cookies, ibex, bookid):
     cookies['QDInfo'] = QDInfo
 
     try: 
-        response = requests.get(url, params=params, cookies=cookies, headers=headers)
+        response = requests.get(url, params=params, cookies=cookies, headers=headers, timeout=30)
         res_text = response.text
-        logger.info(f"[get_chapters] 获取章节列表: {res_text}")
+        logger.info(f"[get_chapters] 获取章节列表: {res_text[:500]}")
         result = response.json()
 
         if result.get('Result') != 0 and result.get('Result') != "0":
@@ -613,6 +636,152 @@ def get_chapters_android_app(user_agent, cookies, ibex, bookid):
     except Exception as e:
         logger.error(f"获取章节列表异常: {e}")
         return []
+
+def get_chapters_android_normalized(user_agent, cookies, ibex, bookid):
+    '''获取安卓端章节列表并转换为与 get_chapters 一致的字段结构'''
+    raw_chapters = get_chapters_android_app(user_agent, cookies, ibex, bookid)
+    chapters = []
+    for chapter in raw_chapters:
+        chapter_id = chapter.get('C')
+        if chapter_id is None:
+            continue
+        try:
+            if int(chapter_id) <= 0:
+                # 版权信息等特殊章节
+                continue
+        except (TypeError, ValueError):
+            pass
+        chapters.append({
+            'chapterid': chapter_id,
+            'chapterName': chapter.get('N'),
+            'postTime': chapter.get('T'),
+            'chapterWordscount': chapter.get('W'),
+            # 安卓的 V=1 表示 VIP 卷（vipStatus），不能区分卷内免费章节；
+            # 免费/收费需要小程序 sS 字段。
+            'isVip': chapter.get('V') in (1, '1'),
+            'isPaid': None,
+        })
+    return chapters
+
+
+def get_unbought_chapters(user_agent, cookies, ibex, bookid):
+    '''获取书籍当前未购买的付费章节ID集合（安卓端接口，需要登录态）
+
+    返回 set；返回 None 表示获取失败（与「全部已购买、集合为空」区分）。
+    '''
+    user_data = solve_user(user_agent, cookies)
+    if not user_data:
+        logger.error('[get_unbought_chapters] 无法处理用户数据，请检查Cookies')
+        return None
+    version = user_data.get('version', '')
+    versioncode = user_data.get('versioncode', '')
+    qid = user_data.get('qid', '')
+    QDInfo = user_data.get('QDInfo', '')
+    userid = user_data.get('userid', '')
+
+    url = 'https://druidv6.if.qidian.com/argus/api/v2/subscription/getunboughtchapterlist'
+    data = {
+        'bookId': str(bookid),
+        'pageSize': '99999',
+        'pageIndex': '1',
+    }
+    ts = str(int(time.time() * 1000))
+    headers = {
+        'User-Agent': user_agent,
+        'Connection': 'Keep-Alive',
+        'Cache-Control': 'max-stale=0',
+        'tstamp': '',
+        'cecelia': '',
+        'QDInfo': '',
+        'gorgon': '',
+        'borgus': '',
+        'ibex': '',
+        'QDSign': '',
+    }
+    QDSign = getQDSign(ts, data, version, qid, userid=userid)
+    QDInfo = getQDInfo_byQDInfo(ts, QDInfo)
+    borgus = getborgus(ts, data, versioncode, qid)
+    ibex = getibex_byibex(ts, ibex)
+
+    headers.update({
+        'tstamp': ts,
+        'QDInfo': QDInfo,
+        'QDSign': QDSign,
+        'borgus': borgus,
+        'ibex': ibex,
+    })
+    cookies['QDInfo'] = QDInfo
+
+    try:
+        response = requests.post(url, data=data, cookies=cookies, headers=headers, timeout=30)
+        res_text = response.text
+        logger.info(f"[get_unbought_chapters] 获取未购买章节: {res_text[:500]}")
+        result = response.json()
+        if result.get('is_captcha') or (result.get('Data') or {}).get('RiskConf', {}).get('BanId'):
+            logger.warning('[get_unbought_chapters] 获取未购买章节触发验证码')
+            return None
+        if result.get('Result') != 0 and result.get('Result') != '0':
+            logger.error(f"[get_unbought_chapters] 响应结果错误: {result.get('Message')}")
+            return None
+        res_data = result.get('Data')
+        if res_data is None:
+            logger.error('[get_unbought_chapters] 响应中缺少 Data')
+            return None
+        unbought = set()
+        for chapter in res_data.get('Chapter') or []:
+            cid = chapter.get('CId')
+            if cid is not None:
+                unbought.add(str(cid))
+        logger.info(f"[get_unbought_chapters] 书籍[{bookid}]未购买章节数: {len(unbought)}")
+        return unbought
+    except Exception as e:
+        logger.error(f"[get_unbought_chapters] 获取未购买章节异常: {e}")
+        return None
+
+
+def get_chapters_with_purchase_status(user_agent, cookies, ibex, bookid):
+    '''获取全量章节，并标注每章「是否免费」「是否可上报」「是否已购」。
+
+    返回 (chapters, purchase_checked)：
+    - chapters: 每章增加
+      isPaid（True=收费，False=免费，None=未知）、
+      purchased（True=已购收费章节，False=未购收费章节，None=免费或未知）、
+      reportable（True=可上报，False=未购收费不可上报，None=未购买信息获取失败）
+    - purchase_checked: 是否成功获取未购买列表；True 时 reportable 可用于随机抽取
+    '''
+    chapters = get_chapters(bookid)
+    if not chapters:
+        logger.warning(f"[get_chapters_with_purchase_status] 小程序章节接口获取失败，尝试安卓端章节接口（书籍[{bookid}]）")
+        chapters = get_chapters_android_normalized(user_agent, cookies, ibex, bookid)
+    if not chapters:
+        return [], False
+
+    paid_known = all(chapter.get('isPaid') is not None for chapter in chapters)
+    if not paid_known:
+        logger.warning("[get_chapters_with_purchase_status] 部分章节缺少免费/收费标记（可能来自安卓回退），将按未购买列表判断可上报范围")
+
+    unbought = get_unbought_chapters(user_agent, cookies, ibex, bookid)
+    if unbought is None:
+        for chapter in chapters:
+            chapter['purchased'] = None
+            chapter['reportable'] = None
+        return chapters, False
+
+    for chapter in chapters:
+        cid = str(chapter.get('chapterid'))
+        if cid in unbought:
+            # 未购买收费章节：不可上报
+            chapter['purchased'] = False
+            chapter['reportable'] = False
+        else:
+            chapter['reportable'] = True
+            if chapter.get('isPaid') is True:
+                chapter['purchased'] = True
+            else:
+                # 免费章节，或安卓回退时收费状态未知但已购/免费均可上报
+                chapter['purchased'] = None
+    return chapters, True
+
 
 def readtime_report(user_agent, cookies, ibex, chapter_Info: dict):
     '''阅读时长上报功能'''

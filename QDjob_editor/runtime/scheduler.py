@@ -14,10 +14,8 @@ import os
 import platform
 import threading
 
-import cron_manager
-import lifecycle
-import run_manager
-import web_config as wc
+from runtime import cron_manager, lifecycle, run_manager, webui_log
+from core import web_config as wc
 
 SYSTEM = platform.system()
 DISABLE_MARK = ".qdjob_schedule_disabled"
@@ -131,6 +129,7 @@ class _Scheduler:
         return bool(self._thread and self._thread.is_alive())
 
     def _loop(self):
+        log = webui_log.get_logger()
         while not self._stop.is_set():
             try:
                 if not is_disabled():
@@ -139,9 +138,14 @@ class _Scheduler:
                     key = now.strftime("%Y-%m-%d %H:%M")
                     if key != self._last_key and match_cron(expr, now):
                         self._last_key = key
-                        run_manager.run_qdjob_blocking(src="定时")
+                        log.info("定时任务触发：cron=%s", expr)
+                        ok, message = run_manager.run_qdjob_blocking(src="定时")
+                        if ok:
+                            log.info("定时任务完成：%s", message)
+                        else:
+                            log.warning("定时任务失败：%s", message)
             except Exception:  # noqa: BLE001
-                pass
+                log.exception("定时调度线程异常（已忽略并继续运行）")
             self._stop.wait(CHECK_INTERVAL)
 
 
@@ -151,6 +155,10 @@ SCHEDULER = _Scheduler()
 def start_auto_scheduler():
     """启动时调用：启动进程内调度线程。"""
     SCHEDULER.start()
+    try:
+        webui_log.get_logger().info("进程内定时调度已启动")
+    except Exception:  # noqa: BLE001
+        pass
     return detect_environment()
 
 

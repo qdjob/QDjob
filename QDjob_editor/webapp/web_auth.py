@@ -10,7 +10,7 @@ import os
 
 from werkzeug.security import generate_password_hash, check_password_hash
 
-import web_config as wc
+from core import web_config as wc
 
 AUTH_FILE = ".webui_auth.json"
 MIN_LENGTH = 4

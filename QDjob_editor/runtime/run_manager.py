@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 
-import web_config as wc
+from core import web_config as wc
 
 SYSTEM = platform.system()
 RUN_STATE_FILE = ".qdjob_run.json"
@@ -31,7 +31,10 @@ def _candidate_dirs():
         dirs.append(os.path.dirname(os.path.abspath(sys.argv[0])))
     except Exception:  # noqa: BLE001
         pass
-    dirs.append(os.path.dirname(os.path.abspath(__file__)))
+    here = os.path.dirname(os.path.abspath(__file__))   # QDjob_editor/runtime
+    package_root = os.path.dirname(here)               # QDjob_editor
+    project_root = os.path.dirname(package_root)       # 仓库根目录
+    dirs.extend([here, package_root, project_root])
     dirs.append(wc.get_workdir())
     dirs.append(os.getcwd())
     # 去重保序
@@ -71,7 +74,9 @@ def _source_main_candidates():
     dirs.extend(_candidate_dirs())
     wd = wc.get_workdir()
     dirs.append(os.path.dirname(wd))
-    dirs.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "QDjob"))
+    project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    dirs.append(project_root)
+    dirs.append(os.path.join(project_root, "QDjob"))
     candidates = []
     override = os.environ.get("QDJOB_SOURCE_MAIN", "").strip()
     if override:
@@ -152,6 +157,15 @@ def _windows_process_path(pid):
 
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            ctypes.c_void_p, wintypes.DWORD,
+            wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = wintypes.BOOL
         handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
         if not handle:
             return None
@@ -181,6 +195,24 @@ def _same_path(a, b):
         return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
     except (OSError, TypeError):
         return False
+
+
+def process_path(pid):
+    """公开接口：返回进程可执行文件路径（无法获取时返回 None）。"""
+    return _process_path(pid)
+
+
+def same_path(a, b):
+    """公开接口：判断两个路径是否指向同一文件（Windows 下忽略大小写）。"""
+    return _same_path(a, b)
+
+
+def terminate_process(pid, expected_exe):
+    """
+    公开接口：仅当 PID 对应可执行文件与 expected_exe 一致时才终止该进程，
+    避免误杀同名/其它程序。
+    """
+    return _terminate_process(pid, expected_exe)
 
 
 def _terminate_process(pid, expected_exe):

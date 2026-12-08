@@ -14,21 +14,22 @@ import os
 import time
 from datetime import datetime
 
-import web_config as wc
+from core import web_config as wc
 from app_info import meta_dict  # noqa: F401  (便于其它模块统一引用)
 
-from Login import QDLogin_PhoneCode, QDLogin_Password, get_random_phone
-from utils import (
+from core.Login import QDLogin_PhoneCode, QDLogin_Password, get_random_phone
+from core.utils import (
     check_user_status,
     check_login_status,
     check_login_risk,
     refresh_cookies,
     search_books,
     get_chapters,
+    get_chapters_with_purchase_status,
     readtime_report,
 )
 
-from logger import LoggerManager
+from core.logger import LoggerManager
 
 try:
     logger = LoggerManager().logger
@@ -402,17 +403,80 @@ def do_search_books(username, keyword):
     return _ok(f"找到 {len(books)} 本书", books)
 
 
-def do_get_chapters(bookid):
-    """获取章节列表（走微信接口，无需登录态）。"""
+def do_get_chapters(bookid, username=None):
+    """获取章节列表并标注购买状态。
+
+    全量章节走微信接口（无需登录态）；若提供 username 且配置了 cookies/ibex，
+    再调用安卓端未购买章节接口，反推出已购买章节。未购买信息获取失败时不阻塞
+    手动选章，只把 purchased 标为 None 并提示用户。
+    """
     if not bookid:
         return _err("请输入书籍ID")
-    try:
-        chapters = get_chapters(bookid)
-    except Exception as e:  # noqa: BLE001
-        return _err(f"获取章节列表时出错: {e}")
+
+    purchase_checked = False
+    chapters = []
+    warn_message = ""
+    tried_full = False
+    if username:
+        _, user, cookies, ua, ibex = get_context(username)
+        if not user:
+            return _err(f"用户 '{username}' 不存在")
+        if cookies and ibex:
+            tried_full = True
+            try:
+                chapters, purchase_checked = get_chapters_with_purchase_status(ua, cookies, ibex, bookid)
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"获取章节及购买状态时出错: {e}")
+                chapters = []
+                tried_full = False
+            if chapters and not purchase_checked:
+                warn_message = "购买状态获取失败（未购买章节或免费/付费标记缺失），无法标注已购状态；仍可手动选择章节"
+        else:
+            warn_message = "用户 cookies 或 ibex 未配置，无法标注购买状态；仍可手动选择章节"
+
+    if not chapters and not tried_full:
+        try:
+            chapters = get_chapters(bookid)
+        except Exception as e:  # noqa: BLE001
+            return _err(f"获取章节列表时出错: {e}")
+        if not chapters:
+            return _err("获取章节列表失败")
+        for chapter in chapters:
+            chapter['purchased'] = None
+        purchase_checked = False
     if not chapters:
         return _err("获取章节列表失败")
-    return _ok(f"获取到 {len(chapters)} 个章节", chapters)
+
+    if not purchase_checked:
+        for chapter in chapters:
+            chapter['purchased'] = None
+
+    paid_known = all(chapter.get('isPaid') is not None for chapter in chapters)
+    purchased_count = sum(1 for chapter in chapters if chapter.get('purchased') is True)
+    unbought_count = sum(1 for chapter in chapters if chapter.get('purchased') is False)
+    free_count = sum(1 for chapter in chapters if chapter.get('isPaid') is False)
+    reportable_count = sum(1 for chapter in chapters if chapter.get('reportable') is True)
+    if purchase_checked and paid_known:
+        message = (
+            f"获取到 {len(chapters)} 个章节：免费 {free_count} 个，"
+            f"已购收费 {purchased_count} 个，未购收费 {unbought_count} 个"
+        )
+    elif purchase_checked:
+        message = (
+            f"获取到 {len(chapters)} 个章节：可上报 {reportable_count} 个，"
+            f"未购收费 {unbought_count} 个（免费/收费细分未知）"
+        )
+    else:
+        message = warn_message or f"获取到 {len(chapters)} 个章节（未标注购买状态）"
+    return _ok(message, {
+        "chapters": chapters,
+        "purchase_checked": purchase_checked,
+        "paid_known": paid_known,
+        "purchased_count": purchased_count,
+        "unbought_count": unbought_count,
+        "free_count": free_count,
+        "reportable_count": reportable_count,
+    })
 
 
 def _parse_final_end(final_end_str):
@@ -423,10 +487,11 @@ def _parse_final_end(final_end_str):
         return None
 
 
-def do_build_records(bookid, chapter_ids, min_dur, max_dur, final_end_str):
+def do_build_records(bookid, chapter_ids, min_dur, max_dur, final_end_str, chapter_vips=None):
     """
     按 GUI 的算法批量生成阅读记录。
     chapter_ids: 已选章节ID列表（按列表顺序）
+    chapter_vips: 与 chapter_ids 对齐的 chapterVip 列表（0=免费，1=付费）；缺省按 1 处理
     """
     import random
 
@@ -445,16 +510,25 @@ def do_build_records(bookid, chapter_ids, min_dur, max_dur, final_end_str):
     if final_ts is None:
         return _err("最终结束时间格式错误，应为 YYYY-MM-DD HH:MM:SS")
 
+    if not isinstance(chapter_vips, (list, tuple)) or len(chapter_vips) != len(chapter_ids):
+        chapter_vips = [1] * len(chapter_ids)
+    try:
+        vips = [1 if int(v) == 1 else 0 for v in chapter_vips]
+    except (TypeError, ValueError):
+        vips = [1] * len(chapter_ids)
+
     chapters = list(reversed(chapter_ids))
+    vip_flags = list(reversed(vips))
     current_end = final_ts
     records = []
-    for ch_id in chapters:
+    for ch_id, vip in zip(chapters, vip_flags):
         minutes = random.randint(min_dur, max_dur)
         read_ms = minutes * 60 * 1000
         start_ts = current_end - read_ms
         records.append({
             "bookid": str(bookid),
             "chapterid": str(ch_id),
+            "chapter_vip": vip,
             "read_ms": read_ms,
             "start_ts": start_ts,
             "end_ts": current_end,
@@ -487,7 +561,7 @@ def do_readtime_report(username, records):
                 "startTime": int(rec["start_ts"]),
                 "endTime": int(rec["end_ts"]),
                 "bookType": 1,
-                "chapterVip": 1,
+                "chapterVip": int(rec.get("chapter_vip", 1)),
                 "scrollMode": 1,
                 "unlockStatus": -100,
                 "unlockReason": -100,

@@ -1,0 +1,59 @@
+# =====================================================================
+# QDjob 配置编辑器 WebUI —— Docker Compose 使用示例
+#
+# 使用方法：
+#   1. 修改下面的 QDJOB_WEBUI_PASSWORD（访问口令，强烈建议设置）
+#   2. 在包含本文件的目录执行：docker compose up -d
+#   3. 浏览器打开：http://<主机IP>:33989
+#   4. 查看日志：docker compose logs -f
+#      停止：    docker compose down
+#
+# 数据（config.json / cookies / logs / crontab.txt）保存在宿主机 ./data 目录。
+# 定时任务由 WebUI 进程内的调度线程负责：容器运行期间按计划执行。
+# =====================================================================
+
+services:
+  qdjob:
+    # 固定版本可写 janiquiz/qdjob:v1.3.6，便于回滚
+    image: janiquiz/qdjob:latest
+    container_name: qdjob
+    restart: unless-stopped
+
+    # 宿主机端口:容器端口（容器内固定监听 33989，除非修改 QDJOB_PORT）
+    ports:
+      - "33989:33989"
+
+    environment:
+      # 时区（影响定时任务与日志时间）
+      TZ: Asia/Shanghai
+      # 运行模式：webui(默认，进程内定时) / both(同 webui) / cron(仅系统 cron，无 WebUI)
+      QDJOB_MODE: webui
+      # 访问口令：请务必修改！留空表示不校验口令（任何人都能访问）
+      QDJOB_WEBUI_PASSWORD: "change-me"
+      # 监听地址：容器内需为 0.0.0.0 才能被外部访问
+      QDJOB_HOST: "0.0.0.0"
+      # 监听端口：如需修改，请同步修改上面的 ports 映射
+      QDJOB_PORT: "33989"
+
+    volumes:
+      # 数据目录（宿主机 ./data <- 容器 /app）
+      - ./data:/app
+      # 如需使用命名卷可改为： - qdjob_data:/app
+
+    # 简易健康检查：探测 WebUI 端口是否可连接
+    healthcheck:
+      test: ["CMD-SHELL", "timeout 3 bash -c '</dev/tcp/127.0.0.1/33989' || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+# 使用命名卷时取消下面注释，并把 volumes 改为 qdjob_data:/app
+# volumes:
+#   qdjob_data:
