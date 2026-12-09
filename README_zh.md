@@ -113,7 +113,7 @@
  * 由于验证码的接口开发难度较大，且需要服务器支持，因此自动处理验证码并不免费，不过你仍然可以选择手动处理验证码。
  * 如何获取tokenid: 
     - [闲鱼](https://m.tb.cn/h.jHTf3v6?tk=Fn666kAeqS0)(推荐)
-    - [我的网站](https://shop.janiquiz.dpdns.org)(发货较慢)
+    - ~[我的网站](https://shop.janiquiz.dpdns.org)(发货较慢)~(已停止)
  * 售后问题请进入下方的TG群组或者邮箱联系
 
 ### 配置日常运行  
