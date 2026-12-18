@@ -1,7 +1,7 @@
 """
 访问口令的存储与校验。
 
-- 口令以 Werkzeug 哈希形式保存在工作目录的 `.webui_auth.json`
+- 口令以 Werkzeug 哈希形式保存在工作目录 `.qdjob/auth.json`
 - 优先级（由 web_editor 决定）：启动参数 > 环境变量 > 本文件
 """
 
@@ -12,12 +12,12 @@ from werkzeug.security import generate_password_hash, check_password_hash
 
 from core import web_config as wc
 
-AUTH_FILE = ".webui_auth.json"
+AUTH_FILE = "auth.json"
 MIN_LENGTH = 4
 
 
 def auth_path():
-    return os.path.join(wc.get_workdir(), AUTH_FILE)
+    return wc.state_path(AUTH_FILE, ".webui_auth.json")
 
 
 def load_auth():

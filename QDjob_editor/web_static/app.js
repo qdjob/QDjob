@@ -93,6 +93,256 @@
     });
   }
 
+  // ---------- 轻量 Markdown 渲染（用于 GitHub Release 说明）----------
+  function safeUrl(url) {
+    const value = String(url || '').trim();
+    return /^https?:\/\//i.test(value) ? value : '';
+  }
+
+  function renderEmphasis(source) {
+    let text = String(source || '');
+    text = text.replace(/~~([^~]+)~~/g, '<del>$1</del>');
+    text = text.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    text = text.replace(/__([^_]+)__/g, '<strong>$1</strong>');
+    text = text.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
+    text = text.replace(/(^|[^_])_([^_\n]+)_/g, '$1<em>$2</em>');
+    return text;
+  }
+
+  function renderInline(source) {
+    if (source === null || source === undefined) return '';
+    let text = escapeHtml(String(source));
+    const stash = [];
+    function hold(html) {
+      stash.push(html);
+      return '\u0000I' + (stash.length - 1) + '\u0000';
+    }
+    // 行内代码
+    text = text.replace(/`([^`\n]+)`/g, function (m, code) {
+      return hold('<code>' + code + '</code>');
+    });
+    // 图片
+    text = text.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, function (m, alt, url) {
+      const safe = safeUrl(url);
+      if (!safe) return m;
+      return hold('<img src="' + safe + '" alt="' + alt + '" loading="lazy">');
+    });
+    // Markdown 链接
+    text = text.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, function (m, label, url) {
+      const safe = safeUrl(url);
+      if (!safe) return m;
+      return hold('<a href="' + safe + '" target="_blank" rel="noopener noreferrer">' +
+        renderEmphasis(label) + '</a>');
+    });
+    // <https://...> 自动链接（转义后为 &lt;...&gt;）
+    text = text.replace(/&lt;(https?:\/\/[^\s&]+(?:&amp;[^\s&]+)*)&gt;/g, function (m, url) {
+      const safe = safeUrl(url);
+      if (!safe) return m;
+      return hold('<a href="' + safe + '" target="_blank" rel="noopener noreferrer">' + safe + '</a>');
+    });
+    // 裸链接
+    text = text.replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, function (m, pre, url) {
+      let trail = '';
+      while (/[.,;:!?]$/.test(url)) {
+        trail = url.slice(-1) + trail;
+        url = url.slice(0, -1);
+      }
+      const safe = safeUrl(url);
+      if (!safe) return m;
+      return pre + hold('<a href="' + safe + '" target="_blank" rel="noopener noreferrer">' +
+        safe + '</a>') + trail;
+    });
+    text = renderEmphasis(text);
+    // 还原占位符（链接文本里可能还嵌套了行内代码等，多轮还原）
+    for (let round = 0; round < 4; round++) {
+      let changed = false;
+      text = text.replace(/\u0000I(\d+)\u0000/g, function (m, idx) {
+        changed = true;
+        return stash[Number(idx)] || '';
+      });
+      if (!changed) break;
+    }
+    return text;
+  }
+
+  function splitTableRow(line) {
+    return String(line || '').trim().replace(/^\|/, '').replace(/\|$/, '').split('|')
+      .map(function (cell) { return cell.trim(); });
+  }
+
+  function renderMarkdown(source) {
+    if (source === null || source === undefined) return '';
+    let text = String(source).replace(/\r\n?/g, '\n');
+    const codeBlocks = [];
+    function extractFence(regex) {
+      text = text.replace(regex, function (m, lang, code) {
+        const language = String(lang || '').trim();
+        const cls = language
+          ? ' class="language-' + escapeHtml(language.replace(/[^0-9A-Za-z_+-]/g, '')) + '"' : '';
+        codeBlocks.push('<pre class="md-code"><code' + cls + '>' +
+          escapeHtml(String(code || '').replace(/\n$/, '')) + '</code></pre>');
+        return '\n\u0000CODEBLOCK' + (codeBlocks.length - 1) + '\u0000\n';
+      });
+    }
+    extractFence(/```[ \t]*([^\n`]*)\n([\s\S]*?)```/g);
+    extractFence(/~~~[ \t]*([^\n~]*)\n([\s\S]*?)~~~/g);
+
+    const lines = text.split('\n');
+    const out = [];
+    let i = 0;
+    let paragraph = [];
+
+    function isBlank(line) { return !line || !line.trim(); }
+    function flushParagraph() {
+      if (!paragraph.length) return;
+      out.push('<p>' + paragraph.map(renderInline).join('<br>') + '</p>');
+      paragraph = [];
+    }
+    function listInfo(line) {
+      const m = /^(\s*)([-*+])\s+(.*)$/.exec(line);
+      if (m) return { indent: m[1].length, ordered: false, text: m[3] };
+      const o = /^(\s*)(\d+)[.)]\s+(.*)$/.exec(line);
+      if (o) return { indent: o[1].length, ordered: true, text: o[3] };
+      return null;
+    }
+    function parseList(start) {
+      const first = listInfo(lines[start]);
+      const baseIndent = first.indent;
+      const ordered = first.ordered;
+      let index = start;
+      const items = [];
+      while (index < lines.length) {
+        const info = listInfo(lines[index]);
+        if (!info) {
+          if (!isBlank(lines[index]) && items.length) {
+            const indent = lines[index].search(/\S/);
+            if (indent > baseIndent) {
+              items[items.length - 1].extra.push(lines[index].trim());
+              index++;
+              continue;
+            }
+          }
+          break;
+        }
+        if (info.indent > baseIndent) {
+          if (!items.length) break;
+          const child = parseList(index);
+          items[items.length - 1].children.push(child.html);
+          index = child.next;
+          continue;
+        }
+        if (info.indent < baseIndent || info.ordered !== ordered) break;
+        let itemText = info.text;
+        let task = null;
+        const taskMatch = /^\[([ xX])\]\s+(.*)$/.exec(itemText);
+        if (taskMatch) {
+          task = taskMatch[1].toLowerCase() === 'x';
+          itemText = taskMatch[2];
+        }
+        items.push({ text: itemText, children: [], extra: [], task: task });
+        index++;
+      }
+      let html = ordered ? '<ol>' : '<ul>';
+      items.forEach(function (item) {
+        let content = item.task === null ? ''
+          : '<input type="checkbox" disabled' + (item.task ? ' checked' : '') + '> ';
+        content += renderInline(item.text);
+        if (item.extra.length) content += '<br>' + item.extra.map(renderInline).join('<br>');
+        html += '<li>' + content + item.children.join('') + '</li>';
+      });
+      html += ordered ? '</ol>' : '</ul>';
+      return { html: html, next: index };
+    }
+    function alignAttr(value) {
+      if (value === 'center') return ' style="text-align:center"';
+      if (value === 'right') return ' style="text-align:right"';
+      return '';
+    }
+
+    while (i < lines.length) {
+      const line = lines[i];
+      if (isBlank(line)) {
+        flushParagraph();
+        i++;
+        continue;
+      }
+      let m = /^\u0000CODEBLOCK(\d+)\u0000$/.exec(line.trim());
+      if (m) {
+        flushParagraph();
+        out.push(codeBlocks[Number(m[1])] || '');
+        i++;
+        continue;
+      }
+      m = /^(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line);
+      if (m) {
+        flushParagraph();
+        const level = m[1].length;
+        out.push('<h' + level + '>' + renderInline(m[2]) + '</h' + level + '>');
+        i++;
+        continue;
+      }
+      if (/^\s{0,3}([-*_])\s*(?:\1\s*){2,}$/.test(line)) {
+        flushParagraph();
+        out.push('<hr>');
+        i++;
+        continue;
+      }
+      if (/^\s{0,3}>\s?/.test(line)) {
+        flushParagraph();
+        const quoted = [];
+        while (i < lines.length && /^\s{0,3}>\s?/.test(lines[i])) {
+          quoted.push(lines[i].replace(/^\s{0,3}>\s?/, ''));
+          i++;
+        }
+        out.push('<blockquote>' + quoted.map(renderInline).join('<br>') + '</blockquote>');
+        continue;
+      }
+      if (line.indexOf('|') >= 0 && i + 1 < lines.length &&
+          /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(lines[i + 1])) {
+        flushParagraph();
+        const header = splitTableRow(line);
+        const aligns = splitTableRow(lines[i + 1]).map(function (cell) {
+          const left = cell.charAt(0) === ':';
+          const right = cell.charAt(cell.length - 1) === ':';
+          if (left && right) return 'center';
+          return right ? 'right' : (left ? 'left' : '');
+        });
+        i += 2;
+        const rows = [];
+        while (i < lines.length && !isBlank(lines[i]) && lines[i].indexOf('|') >= 0) {
+          rows.push(splitTableRow(lines[i]));
+          i++;
+        }
+        let html = '<div class="md-table-wrap"><table class="md-table"><thead><tr>';
+        header.forEach(function (cell, idx) {
+          html += '<th' + alignAttr(aligns[idx]) + '>' + renderInline(cell) + '</th>';
+        });
+        html += '</tr></thead><tbody>';
+        rows.forEach(function (row) {
+          html += '<tr>';
+          header.forEach(function (cell, idx) {
+            html += '<td' + alignAttr(aligns[idx]) + '>' + renderInline(row[idx] || '') + '</td>';
+          });
+          html += '</tr>';
+        });
+        html += '</tbody></table></div>';
+        out.push(html);
+        continue;
+      }
+      if (listInfo(line)) {
+        flushParagraph();
+        const parsed = parseList(i);
+        out.push(parsed.html);
+        i = parsed.next;
+        continue;
+      }
+      paragraph.push(line);
+      i++;
+    }
+    flushParagraph();
+    return out.join('');
+  }
+
   // ---------- API ----------
   async function api(method, url, data, opts) {
     opts = opts || {};
@@ -129,6 +379,7 @@
   window.UI = {
     api, toast, openModal, closeModal, confirmDialog,
     escapeHtml, qs, qsa, applyTheme, solveCaptcha, status, clearStatus,
+    renderMarkdown,
   };
 
   // ---------- 腾讯验证码（内嵌浏览器，替代 pywebview）----------
@@ -175,5 +426,53 @@
       });
     });
   }
+
+  // ---------- 更新提示 ----------
+  function dismissUpdatePopup(version) {
+    try {
+      fetch('/api/update/dismiss', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Accept': 'application/json',
+          'X-CSRF-Token': APP.csrfToken || '',
+        },
+        credentials: 'same-origin',
+        body: JSON.stringify({ version: version || '' }),
+        keepalive: true,
+      }).catch(function () { });
+    } catch (e) { /* ignore */ }
+  }
+
+  function maybeShowUpdatePopup() {
+    const info = APP.updateNotification || {};
+    const rel = info.release;
+    if (!info.popup || !rel || !rel.tag) return;
+    const notes = rel.notes || '';
+    const published = rel.published_at ? String(rel.published_at).slice(0, 10) : '';
+    const html =
+      '<div class="update-popup-head">' +
+        '<div><h3>发现新版本 <span class="tag ok">' + escapeHtml(rel.tag) + '</span></h3>' +
+        '<div class="muted update-popup-meta">当前版本 ' + escapeHtml(APP.version || '') +
+        (published ? ' · 发布于 ' + escapeHtml(published) : '') + '</div></div>' +
+        '<button class="icon-btn" id="upd-popup-close" aria-label="关闭">×</button>' +
+      '</div>' +
+      '<div class="release-notes md-body" id="upd-popup-notes">' +
+        (renderMarkdown(notes) || '<p class="muted">（无更新说明）</p>') +
+      '</div>' +
+      '<div class="modal-actions">' +
+        '<button class="btn" id="upd-popup-later">暂不更新</button>' +
+        '<a class="btn primary" href="/update" id="upd-popup-view">查看并更新</a>' +
+      '</div>';
+    openModal(html);
+    // 弹窗每个版本只展示一次；红点由服务端状态一直保留，直到版本被更新
+    dismissUpdatePopup(rel.tag);
+    const closeBtn = document.getElementById('upd-popup-close');
+    const laterBtn = document.getElementById('upd-popup-later');
+    if (closeBtn) closeBtn.addEventListener('click', closeModal);
+    if (laterBtn) laterBtn.addEventListener('click', closeModal);
+  }
+
+  maybeShowUpdatePopup();
 })();
 

@@ -14,6 +14,8 @@ WebUI 在线更新：检查 GitHub Release、镜像测速、下载、校验、�
 - Windows 不能在运行中覆盖 exe：交给一个隐藏的 PowerShell 助手，等旧进程退出后替换并启动
 - Linux / Docker 用同目录临时文件 + os.replace 原子替换，然后 os.execv（Docker 为 PID 1 也能原地更新）
 - 更新任务在后台线程执行，页面轮询 /api/update/status
+- 支持每天自动检查（可开关）、记录检查结果；正式版更新在打开 WebUI 时显示红点与一次性弹窗，
+  预发布版本不主动提示，仅允许在更新页手动选择
 """
 
 import hashlib
@@ -37,12 +39,19 @@ from runtime import instance, lifecycle, run_manager, webui_log
 
 GITHUB_REPO = "qdjob/QDjob"
 GITHUB_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=50"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
 USER_AGENT = "QDjob-WebUI-Updater"
 
-CONFIG_FILE = ".qdjob_update.json"
-UPDATE_DIR = ".updates"
+CONFIG_FILE = "update.json"
+STATE_FILE = "update_state.json"
+UPDATE_DIR = "updates"
 ACTIVE_STATES = {"checking", "testing", "downloading", "extracting", "installing", "restarting"}
+
+# 自动检查更新：正式版每天检查一次；失败后 1 小时重试
+CHECK_INTERVAL = 24 * 60 * 60
+RETRY_INTERVAL = 60 * 60
+AUTO_CHECK_POLL = 60
 
 DEFAULT_MIRRORS = [
     "https://gh-proxy.com/",
@@ -57,12 +66,25 @@ DEFAULT_MIRRORS = [
 DEFAULT_CONFIG = {
     "mode": "mirror",          # mirror | direct
     "mirrors": list(DEFAULT_MIRRORS),
-    "auto_check": False,
+    "auto_check": True,        # 每天自动检查一次更新（用户可手动关闭）
+    "auto_check_initialized": False,
+}
+
+DEFAULT_STATE = {
+    "last_attempt": 0.0,
+    "last_success": 0.0,
+    "last_error": "",
+    "stable": None,            # 最近一次检查到的正式版 Release 摘要
+    "prerelease": None,        # 最近一次检查到的最新预发布版 Release 摘要
+    "dismissed_version": "",   # 已关闭过更新弹窗的版本（该版本不再弹窗）
 }
 
 _log = None
 _lock = threading.RLock()
+_check_lock = threading.Lock()
 _thread = None
+_auto_thread = None
+_auto_wake = threading.Event()
 _task = {
     "state": "idle",
     "message": "",
@@ -93,7 +115,7 @@ def _logger():
 
 # ==================== 配置 ====================
 def config_path():
-    return os.path.join(wc.get_workdir(), CONFIG_FILE)
+    return wc.state_path(CONFIG_FILE, ".qdjob_update.json")
 
 
 def _normalize_mirrors(items):
@@ -121,10 +143,18 @@ def load_config():
     if not isinstance(data, dict):
         data = {}
     mode = data.get("mode") if data.get("mode") in ("mirror", "direct") else "mirror"
+    # 旧版本配置里的 auto_check 是内部占位默认值（当时页面还没有开关），不能视为用户主动关闭；
+    # 只有用户在新版本更新页保存过设置后，才按用户保存的值生效。
+    initialized = data.get("auto_check_initialized")
+    if initialized is None:
+        auto_check = True
+    else:
+        auto_check = bool(data.get("auto_check", True))
     return {
         "mode": mode,
         "mirrors": _normalize_mirrors(data.get("mirrors")),
-        "auto_check": bool(data.get("auto_check", False)),
+        "auto_check": auto_check,
+        "auto_check_initialized": bool(initialized),
     }
 
 
@@ -136,17 +166,67 @@ def save_config(payload):
     mirrors = _normalize_mirrors(payload.get("mirrors", current["mirrors"]))
     if not mirrors:
         raise UpdateError("至少需要保留一个镜像源")
+    auto_check = bool(payload.get("auto_check", current["auto_check"]))
     data = {
         "mode": mode,
         "mirrors": mirrors,
-        "auto_check": bool(payload.get("auto_check", current["auto_check"])),
+        "auto_check": auto_check,
+        "auto_check_initialized": True,
     }
     path = config_path()
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
     os.replace(tmp, path)
+    if auto_check and not current["auto_check"]:
+        # 刚开启自动检查：立即安排一次检查，而不是等到 24 小时后
+        with _lock:
+            state = load_state()
+            state["last_attempt"] = 0.0
+            state["last_error"] = ""
+            save_state(state)
+        _auto_wake.set()
     return data
+
+
+# ==================== 检查结果状态 ====================
+def state_path():
+    return wc.state_path(STATE_FILE, ".qdjob_update_state.json")
+
+
+def load_state():
+    with _lock:
+        data = {}
+        try:
+            with open(state_path(), "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            data = {}
+    if not isinstance(data, dict):
+        data = {}
+    state = dict(DEFAULT_STATE)
+    for key in ("last_attempt", "last_success"):
+        try:
+            state[key] = float(data.get(key) or 0.0)
+        except (TypeError, ValueError):
+            state[key] = 0.0
+    state["last_error"] = str(data.get("last_error") or "")
+    state["dismissed_version"] = str(data.get("dismissed_version") or "")
+    for key in ("stable", "prerelease"):
+        value = data.get(key)
+        state[key] = value if isinstance(value, dict) else None
+    return state
+
+
+def save_state(state):
+    path = state_path()
+    directory = os.path.dirname(path) or "."
+    with _lock:
+        os.makedirs(directory, exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
 
 
 # ==================== 代理 / HTTP ====================
@@ -227,35 +307,81 @@ def _read_json(url, timeout=10.0):
         data = json.loads(raw.decode("utf-8", errors="replace"))
     except ValueError as e:
         raise UpdateError("GitHub 返回内容不是有效 JSON") from e
-    if not isinstance(data, dict):
+    if not isinstance(data, (dict, list)):
         raise UpdateError("GitHub 返回内容格式异常")
     return data
 
 
-def _api_candidates():
-    yield GITHUB_API
+def _api_candidates(endpoint=None):
+    endpoint = endpoint or RELEASES_API
+    yield endpoint
     # GitHub API 本身通常不适合走 release 镜像；只尝试前几个常见镜像作为兜底
     for prefix in load_config()["mirrors"][:3]:
-        yield prefix + GITHUB_API
+        yield prefix + endpoint
 
 
 # ==================== 版本 / 资产 ====================
-def _version_tuple(text):
-    match = re.search(r"(\d+(?:\.\d+)*)", str(text or ""))
+def _version_key(text):
+    """解析版本号，返回 (数字主体, 预发布标识列表)；无法解析返回 None。"""
+    raw = str(text or "").strip()
+    match = re.search(r"(\d+(?:\.\d+)*)", raw)
     if not match:
         return None
-    return tuple(int(part) for part in match.group(1).split("."))
+    core = tuple(int(part) for part in match.group(1).split("."))
+    rest = raw[match.end():].strip()
+    rest = rest.lstrip("-_.")
+    rest = rest.split("+", 1)[0]
+    prerelease = [part for part in re.split(r"[.\-_]", rest.lower()) if part]
+    return core, prerelease
+
+
+def _compare_prerelease(a, b):
+    """SemVer 风格比较预发布标识：无预发布 > 有预发布；数字 < 字母。"""
+    if not a and not b:
+        return 0
+    if not a:
+        return 1
+    if not b:
+        return -1
+    for left, right in zip(a, b):
+        if left == right:
+            continue
+        left_num = left.isdigit()
+        right_num = right.isdigit()
+        if left_num and right_num:
+            return (int(left) > int(right)) - (int(left) < int(right))
+        if left_num != right_num:
+            return -1 if left_num else 1
+        return (left > right) - (left < right)
+    return (len(a) > len(b)) - (len(a) < len(b))
 
 
 def is_newer(latest, current):
-    a = _version_tuple(latest)
-    b = _version_tuple(current)
+    a = _version_key(latest)
+    b = _version_key(current)
     if a is None or b is None:
         return str(latest or "").strip() != str(current or "").strip()
-    length = max(len(a), len(b))
-    a = a + (0,) * (length - len(a))
-    b = b + (0,) * (length - len(b))
-    return a > b
+    core_a, pre_a = a
+    core_b, pre_b = b
+    length = max(len(core_a), len(core_b))
+    core_a = core_a + (0,) * (length - len(core_a))
+    core_b = core_b + (0,) * (length - len(core_b))
+    if core_a != core_b:
+        return core_a > core_b
+    return _compare_prerelease(pre_a, pre_b) > 0
+
+
+def _prerelease_available(stable_tag, prerelease_tag, current):
+    """预发布版本是否值得展示（不主动提示，仅用于更新页手动选择）。
+
+    仅当预发布版比当前版本新，且不落后于已有正式版更新时提供；
+    避免正式版已发布后仍把同版本的旧预发布版列出来。
+    """
+    if not prerelease_tag or not is_newer(prerelease_tag, current):
+        return False
+    if stable_tag and is_newer(stable_tag, current) and not is_newer(prerelease_tag, stable_tag):
+        return False
+    return True
 
 
 def platform_label():
@@ -298,18 +424,19 @@ def _find_asset(release, name):
     return None
 
 
-def _release_summary(release, include_asset=True):
+def _release_summary(release, asset_name=None, include_asset=True):
     tag = str(release.get("tag_name") or "").strip()
     name = str(release.get("name") or tag)
     asset = None
-    if include_asset:
-        asset = _find_asset(release, platform_asset_name())
+    if include_asset and asset_name:
+        asset = _find_asset(release, asset_name)
     return {
         "tag": tag,
         "name": name,
         "notes": str(release.get("body") or ""),
         "published_at": release.get("published_at") or "",
         "html_url": release.get("html_url") or RELEASES_PAGE,
+        "prerelease": bool(release.get("prerelease")),
         "asset": {
             "name": asset.get("name"),
             "size": int(asset.get("size") or 0),
@@ -319,58 +446,197 @@ def _release_summary(release, include_asset=True):
     }
 
 
-def fetch_release(force=False):
+def fetch_releases(force=False):
+    """获取 Release 列表，分别返回最新正式版与最新预发布版。"""
     with _lock:
         if not force and _release_cache["data"] and time.time() - _release_cache["time"] < 120:
             return _release_cache["data"]
     last_error = None
-    for url in _api_candidates():
+    for url in _api_candidates(RELEASES_API):
         try:
             data = _read_json(url)
+            if isinstance(data, dict):
+                data = [data]
+            if not isinstance(data, list):
+                raise UpdateError("GitHub 返回内容格式异常")
+            stable = None
+            prerelease = None
+            for item in data:
+                if not isinstance(item, dict) or item.get("draft"):
+                    continue
+                if item.get("prerelease"):
+                    if prerelease is None:
+                        prerelease = item
+                elif stable is None:
+                    stable = item
+            result = {"stable": stable, "prerelease": prerelease}
             with _lock:
                 _release_cache["time"] = time.time()
-                _release_cache["data"] = data
-            return data
+                _release_cache["data"] = result
+            return result
         except UpdateError as e:
             last_error = e
             continue
     raise last_error or UpdateError("无法获取 Release 信息")
 
 
-def check_for_update(force=False):
-    release = fetch_release(force=force)
-    latest = str(release.get("tag_name") or "").strip()
-    current = app_info.VERSION
-    asset_name = None
-    asset_error = ""
-    try:
-        asset_name = platform_asset_name()
-    except UpdateError as e:
-        asset_error = str(e)
-    summary = _release_summary(release, include_asset=bool(asset_name))
-    has_update = bool(latest) and is_newer(latest, current)
+def fetch_release(force=False):
+    """兼容旧调用：返回最新正式版 Release（没有则返回空字典）。"""
+    return fetch_releases(force=force).get("stable") or {}
+
+
+def _install_note():
     supported = bool(run_manager.is_compiled())
     if not supported:
-        install_note = "源码运行不支持自动替换，请使用 git pull 更新"
-    elif lifecycle.is_docker():
-        install_note = (
+        return "源码运行不支持自动替换，请使用 git pull 更新"
+    if lifecycle.is_docker():
+        return (
             "Docker 环境将直接替换容器内 /usr/local/bin 下的程序并原地重启，"
             "无需重新拉取镜像；容器重建后会恢复为镜像内版本"
         )
-    else:
-        install_note = "下载后会自动解压、替换程序文件并重启 WebUI"
+    return "下载后会自动解压、替换程序文件并重启 WebUI"
+
+
+def _record_check(info):
+    with _lock:
+        state = load_state()
+        now = time.time()
+        state["last_attempt"] = now
+        state["last_success"] = now
+        state["last_error"] = ""
+        state["stable"] = info.get("release")
+        state["prerelease"] = info.get("prerelease")
+        save_state(state)
+
+
+def _record_check_error(message):
+    with _lock:
+        state = load_state()
+        state["last_attempt"] = time.time()
+        state["last_error"] = str(message or "检查更新失败")
+        save_state(state)
+
+
+def check_for_update(force=False):
+    """检查更新并记录结果（自动检查与手动检查共用）。"""
+    with _check_lock:
+        releases = fetch_releases(force=force)
+        stable_release = releases.get("stable")
+        prerelease_release = releases.get("prerelease")
+        current = app_info.VERSION
+        asset_name = None
+        asset_error = ""
+        try:
+            asset_name = platform_asset_name()
+        except UpdateError as e:
+            asset_error = str(e)
+        stable = _release_summary(stable_release, asset_name) if stable_release else None
+        prerelease = _release_summary(prerelease_release, asset_name) if prerelease_release else None
+        stable_tag = str((stable or {}).get("tag") or "").strip()
+        prerelease_tag = str((prerelease or {}).get("tag") or "").strip()
+        has_update = bool(stable_tag) and is_newer(stable_tag, current)
+        has_prerelease = _prerelease_available(stable_tag, prerelease_tag, current)
+        supported = bool(run_manager.is_compiled())
+        info = {
+            "current": current,
+            "latest": stable_tag,
+            "has_update": has_update,
+            "release": stable,
+            "prerelease": prerelease,
+            "latest_prerelease": prerelease_tag,
+            "has_prerelease": has_prerelease,
+            "asset_name": asset_name,
+            "asset_error": asset_error,
+            "platform": platform_label(),
+            "packaged": supported,
+            "docker": lifecycle.is_docker(),
+            "install_note": _install_note(),
+        }
+        _record_check(info)
+        return info
+
+
+def notification():
+    """供页面展示的更新提示（只包含正式版提示，预发布版不主动提示）。"""
+    state = load_state()
+    current = app_info.VERSION
+    stable = state.get("stable") or {}
+    prerelease = state.get("prerelease") or {}
+    stable_tag = str(stable.get("tag") or "").strip()
+    prerelease_tag = str(prerelease.get("tag") or "").strip()
+    has_update = bool(stable_tag) and is_newer(stable_tag, current)
+    has_prerelease = _prerelease_available(stable_tag, prerelease_tag, current)
+    dismissed = str(state.get("dismissed_version") or "")
     return {
-        "current": current,
-        "latest": latest,
-        "has_update": has_update,
-        "release": summary,
-        "asset_name": asset_name,
-        "asset_error": asset_error,
-        "platform": platform_label(),
-        "packaged": supported,
-        "docker": lifecycle.is_docker(),
-        "install_note": install_note,
+        "available": has_update,
+        "popup": bool(has_update and dismissed != stable_tag),
+        "release": stable if has_update else None,
+        "prerelease": prerelease if has_prerelease else None,
+        "has_prerelease": has_prerelease,
+        "last_check": state.get("last_success") or 0,
+        "last_attempt": state.get("last_attempt") or 0,
+        "last_error": state.get("last_error") or "",
     }
+
+
+def dismiss_update(version=""):
+    """关闭更新弹窗：同一版本不再弹窗，但红点仍保留。"""
+    with _lock:
+        state = load_state()
+        stable = state.get("stable") or {}
+        tag = str(stable.get("tag") or "").strip()
+        if not tag:
+            return notification()
+        if version and str(version) != tag:
+            raise UpdateError("更新版本已变化，请刷新页面")
+        state["dismissed_version"] = tag
+        save_state(state)
+    return notification()
+
+
+def _auto_check_due():
+    state = load_state()
+    last_attempt = float(state.get("last_attempt") or 0.0)
+    if last_attempt <= 0:
+        return True
+    interval = RETRY_INTERVAL if state.get("last_error") else CHECK_INTERVAL
+    return time.time() - last_attempt >= interval
+
+
+def _auto_check_loop():
+    log = _logger()
+    while True:
+        try:
+            if load_config().get("auto_check") and _auto_check_due():
+                log.info("自动检查更新开始（每日检查）")
+                try:
+                    info = check_for_update(force=True)
+                    if info.get("has_update"):
+                        log.info(
+                            "自动检查更新发现新版本：%s（当前 %s）",
+                            info.get("latest"), info.get("current"),
+                        )
+                    else:
+                        log.info("自动检查更新：当前已是最新正式版（%s）", info.get("current"))
+                except UpdateError as e:
+                    _record_check_error(str(e))
+                    log.warning("自动检查更新失败：%s", e)
+        except Exception:  # noqa: BLE001
+            log.exception("自动检查更新线程异常")
+        _auto_wake.wait(AUTO_CHECK_POLL)
+        _auto_wake.clear()
+
+
+def start_auto_checker():
+    """启动每日自动检查更新线程（幂等）。"""
+    global _auto_thread
+    with _lock:
+        if _auto_thread is not None and _auto_thread.is_alive():
+            return
+        _auto_thread = threading.Thread(
+            target=_auto_check_loop, name="qdjob-auto-update", daemon=True
+        )
+        _auto_thread.start()
 
 
 # ==================== 镜像测速 / 下载 ====================
@@ -540,6 +806,7 @@ def status():
         "task": task_snapshot(),
         "mirrors_default": list(DEFAULT_MIRRORS),
         "releases_page": RELEASES_PAGE,
+        "notification": notification(),
     }
 
 
@@ -551,7 +818,7 @@ def _busy():
 
 
 def _update_dir():
-    return os.path.join(wc.get_workdir(), UPDATE_DIR)
+    return wc.state_subdir(UPDATE_DIR, ".updates")
 
 
 def _cleanup_old_updates(keep=None):
@@ -588,7 +855,7 @@ def _check_target_writable(path):
 
 def _qdjob_running():
     try:
-        with open(os.path.join(wc.get_workdir(), ".qdjob_run.json"), "r", encoding="utf-8") as f:
+        with open(run_manager.run_state_path(), "r", encoding="utf-8") as f:
             data = json.load(f)
         pid = int(data.get("pid") or 0)
     except (OSError, ValueError, TypeError):
@@ -828,7 +1095,7 @@ def _install(extracted, staging, version):
 
 
 # ==================== 任务入口 ====================
-def _run_update():
+def _run_update(target="stable"):
     staging = None
     try:
         _set_task(
@@ -836,13 +1103,30 @@ def _run_update():
             downloaded=0, total=0, speed=0, mirror="", mirror_tests=[], started=time.time(),
         )
         info = check_for_update(force=True)
-        if not info["has_update"]:
-            _set_task(state="done", message=f"当前已是最新版本（{app_info.VERSION}）", percent=100)
-            return
-        asset = info["release"].get("asset")
+        if target == "prerelease":
+            release = info.get("prerelease")
+            if not release or not info.get("has_prerelease"):
+                _set_task(
+                    state="done",
+                    message=f"当前没有可用的预发布版本（当前 {app_info.VERSION}）",
+                    percent=100,
+                )
+                return
+        else:
+            release = info.get("release")
+            if not info.get("has_update") or not release:
+                _set_task(
+                    state="done",
+                    message=f"当前已是最新正式版（{app_info.VERSION}）",
+                    percent=100,
+                )
+                return
+        asset = release.get("asset")
         if not asset:
             raise UpdateError(info.get("asset_error") or "当前平台的更新包不存在")
-        version = info["latest"]
+        version = str(release.get("tag") or "").strip()
+        if not version:
+            raise UpdateError("Release 版本号为空")
         asset_url = asset.get("download_url") or ""
         if not asset_url:
             raise UpdateError("Release 资源下载地址为空")
@@ -900,14 +1184,18 @@ def _run_update():
                 shutil.rmtree(staging, ignore_errors=True)
 
 
-def start_update():
-    """启动后台更新任务；返回是否成功启动。"""
+def start_update(target="stable"):
+    """启动后台更新任务；target 为 stable（正式版）或 prerelease（预发布版）。"""
     global _thread
+    if target not in ("stable", "prerelease"):
+        raise UpdateError("更新目标无效")
     with _lock:
         if _task.get("state") in ACTIVE_STATES or (_thread is not None and _thread.is_alive()):
             raise UpdateError("已有更新任务正在进行")
         if not run_manager.is_compiled():
             raise UpdateError("源码运行不支持自动更新")
-        _thread = threading.Thread(target=_run_update, name="qdjob-updater", daemon=True)
+        _thread = threading.Thread(
+            target=_run_update, args=(target,), name="qdjob-updater", daemon=True
+        )
         _thread.start()
     return True

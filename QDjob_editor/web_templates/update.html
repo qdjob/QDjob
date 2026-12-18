@@ -1,0 +1,347 @@
+{% extends "base.html" %}
+{% block title %}更新 · QDjob 配置编辑器{% endblock %}
+
+{% block content %}
+<h1 class="page-title">程序更新</h1>
+<p class="page-desc">
+  从公开仓库 <a href="https://github.com/qdjob/QDjob/releases" target="_blank" rel="noopener">qdjob/QDjob</a>
+  的 Release 检查并安装新版本。
+  当前版本：<span class="tag info" id="upd-current">-</span>
+  <span class="muted" id="upd-platform"></span>
+  <span class="muted" id="upd-last-check"></span>
+</p>
+
+<div class="card">
+  <div class="card-title">🔄 检查更新</div>
+  <p class="muted" id="upd-install-note"></p>
+  <div class="grid cols-2">
+    <div class="field">
+      <label>下载方式</label>
+      <select id="upd-mode">
+        <option value="mirror">自动选择镜像（推荐）</option>
+        <option value="direct">不使用镜像（系统代理 / 直连）</option>
+      </select>
+      <div class="help">镜像模式会并发测速，自动选择延迟最低的源；全部失败时回退直连。</div>
+    </div>
+    <div class="field">
+      <label>镜像源（每行一个）</label>
+      <textarea id="upd-mirrors" rows="5" spellcheck="false"></textarea>
+      <div class="help">支持 gh-proxy / ghfast 等前缀式镜像；留空则恢复默认列表。</div>
+    </div>
+  </div>
+  <div class="field">
+    <label class="checkbox" style="width:fit-content">
+      <input type="checkbox" id="upd-auto" checked> 每天自动检查更新
+    </label>
+    <div class="help">每天检查一次正式版更新；发现更新会记录并在下次打开 WebUI 时显示红点与弹窗（每个版本只弹窗一次）。预发布版不主动提示，可在本页下方手动选择安装。</div>
+  </div>
+  <div class="btn-row">
+    <button class="btn primary" id="upd-check">检查更新</button>
+    <button class="btn" id="upd-save">保存设置</button>
+  </div>
+  <div id="upd-status"></div>
+</div>
+
+<div class="card hidden" id="upd-release-card">
+  <div class="row between">
+    <div class="card-title" style="margin:0">📦 新版本 <span class="tag ok" id="upd-latest"></span></div>
+    <span class="muted" id="upd-published"></span>
+  </div>
+  <p class="muted" id="upd-asset"></p>
+  <details>
+    <summary>查看更新说明</summary>
+    <div class="release-notes md-body" id="upd-notes"></div>
+  </details>
+  <div class="btn-row mt-16">
+    <button class="btn primary" id="upd-install">下载并安装（完成后自动重启）</button>
+    <a class="btn" id="upd-release-link" href="#" target="_blank" rel="noopener">在 GitHub 查看</a>
+  </div>
+  <div id="upd-install-status"></div>
+</div>
+
+<div class="card hidden" id="upd-prerelease-card">
+  <details>
+    <summary>预发布版本 <span class="tag mute" id="upd-pre-latest"></span> <span class="muted" style="font-weight:400">（不会主动提示，仅支持手动选择更新）</span></summary>
+    <p class="muted" id="upd-pre-published"></p>
+    <p class="muted" id="upd-pre-asset"></p>
+    <div class="release-notes md-body" id="upd-pre-notes"></div>
+    <div class="btn-row mt-16">
+      <button class="btn" id="upd-pre-install">下载并安装预发布版（完成后自动重启）</button>
+      <a class="btn" id="upd-pre-link" href="#" target="_blank" rel="noopener">在 GitHub 查看</a>
+    </div>
+    <div id="upd-pre-status"></div>
+  </details>
+</div>
+
+<div class="card hidden" id="upd-progress-card">
+  <div class="card-title">⏳ 更新进度</div>
+  <div class="progress"><div id="upd-progress-bar"></div></div>
+  <p class="mt-8" id="upd-progress-text">准备中...</p>
+  <p class="muted" id="upd-progress-meta"></p>
+</div>
+
+<div class="card">
+  <div class="card-title">ℹ️ 说明</div>
+  <ul class="muted" style="margin:0;padding-left:18px;line-height:1.9">
+    <li>更新包含 WebUI 与 QDjob 两个程序文件；下载后会解压、校验并替换。</li>
+    <li>Windows 会先退出当前程序，再由更新助手替换文件并自动启动新版本；页面会短暂断开。</li>
+    <li>Linux / Docker 会原地替换可执行文件并重启当前进程。Docker 无需重新拉取镜像，但容器被删除重建后会恢复为镜像内版本。</li>
+    <li>源码运行不支持自动替换，请使用 <code>git pull</code> 更新。</li>
+  </ul>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const upd = {
+  status: null,
+  release: null,
+  timer: null,
+  installing: false,
+  target: 'stable',
+  installStatus: '#upd-install-status',
+};
+
+function fmtBytes(n) {
+  if (!n) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let i = 0, v = n;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return v.toFixed(i === 0 ? 0 : 1) + ' ' + units[i];
+}
+
+function fmtTime(ts) {
+  if (!ts) return '';
+  try {
+    return new Date(Number(ts) * 1000).toLocaleString('zh-CN', { hour12: false });
+  } catch (e) { return ''; }
+}
+
+function setProgress(task) {
+  const card = UI.qs('#upd-progress-card');
+  if (!task || task.state === 'idle') { card.classList.add('hidden'); return; }
+  card.classList.remove('hidden');
+  const pct = Math.max(0, Math.min(100, Number(task.percent) || 0));
+  UI.qs('#upd-progress-bar').style.width = pct + '%';
+  UI.qs('#upd-progress-text').textContent = task.message || task.state;
+  const parts = [];
+  if (task.total) parts.push(fmtBytes(task.downloaded) + ' / ' + fmtBytes(task.total));
+  if (task.speed) parts.push(fmtBytes(task.speed) + '/s');
+  if (task.mirror) parts.push('下载源：' + task.mirror);
+  if (task.state === 'downloading' && !task.total) parts.push('已下载 ' + fmtBytes(task.downloaded));
+  UI.qs('#upd-progress-meta').textContent = parts.join(' · ');
+}
+
+async function loadStatus() {
+  const res = await UI.api('GET', '/api/update/status', undefined, { silent: true });
+  if (!res.ok) return;
+  upd.status = res.data;
+  const d = res.data;
+  UI.qs('#upd-current').textContent = d.current;
+  UI.qs('#upd-platform').textContent = ' · ' + d.platform + (d.docker ? ' · Docker' : '');
+  UI.qs('#upd-install-note').textContent = d.packaged
+    ? (d.docker ? '当前为 Docker 环境：将直接替换容器内程序并原地重启。' : '更新完成后程序会自动重启。')
+    : '当前为源码运行，仅支持检查更新，不支持自动替换。';
+  UI.qs('#upd-mode').value = d.config.mode;
+  UI.qs('#upd-mirrors').value = (d.config.mirrors || []).join('\n');
+  UI.qs('#upd-auto').checked = !!d.config.auto_check;
+  const n = d.notification || {};
+  const last = fmtTime(n.last_check);
+  UI.qs('#upd-last-check').textContent = last
+    ? ' · 上次检查：' + last + (n.last_error ? '（最近一次检查失败）' : '')
+    : ' · 尚未完成检查';
+  // 展示已记录的检查结果（不额外请求 GitHub），预发布版仅作为较低优先级的手动选项
+  showRelease({
+    current: d.current,
+    latest: n.release ? n.release.tag : '',
+    has_update: !!n.available,
+    release: n.release || null,
+    prerelease: n.prerelease || null,
+    has_prerelease: !!n.has_prerelease,
+    packaged: d.packaged,
+    asset_error: '',
+  });
+  setProgress(d.task);
+  if (d.task && ['checking', 'testing', 'downloading', 'extracting', 'installing', 'restarting'].includes(d.task.state)) {
+    upd.installing = true;
+    startPolling();
+  }
+}
+
+function setMarkdown(el, notes) {
+  const content = String(notes || '');
+  el.innerHTML = content.trim() ? UI.renderMarkdown(content) : '<p class="muted">（无更新说明）</p>';
+}
+
+function showRelease(data) {
+  upd.release = data;
+
+  // 正式版（主动提示）
+  const card = UI.qs('#upd-release-card');
+  const stable = data.release;
+  if (!data.has_update || !stable) {
+    card.classList.add('hidden');
+  } else {
+    card.classList.remove('hidden');
+    UI.qs('#upd-latest').textContent = stable.tag || data.latest || '';
+    UI.qs('#upd-published').textContent = String(stable.published_at || '').slice(0, 10);
+    setMarkdown(UI.qs('#upd-notes'), stable.notes);
+    UI.qs('#upd-release-link').href = stable.html_url || '#';
+    const asset = stable.asset;
+    if (asset) {
+      UI.qs('#upd-asset').textContent = '更新包：' + asset.name + ' · ' + fmtBytes(asset.size);
+    } else {
+      UI.qs('#upd-asset').textContent = data.asset_error || '未找到适用于当前平台的更新包';
+    }
+    const btn = UI.qs('#upd-install');
+    btn.disabled = !data.packaged || !asset;
+    btn.textContent = data.packaged ? '下载并安装（完成后自动重启）' : '源码运行不支持自动安装';
+  }
+
+  // 预发布版（不主动提示，仅允许手动更新，视觉优先级较低）
+  const preCard = UI.qs('#upd-prerelease-card');
+  const pre = data.prerelease;
+  if (!data.has_prerelease || !pre) {
+    preCard.classList.add('hidden');
+  } else {
+    preCard.classList.remove('hidden');
+    UI.qs('#upd-pre-latest').textContent = pre.tag || '';
+    UI.qs('#upd-pre-published').textContent = String(pre.published_at || '').slice(0, 10);
+    setMarkdown(UI.qs('#upd-pre-notes'), pre.notes);
+    UI.qs('#upd-pre-link').href = pre.html_url || '#';
+    const preAsset = pre.asset;
+    const preAssetEl = UI.qs('#upd-pre-asset');
+    if (preAssetEl) {
+      preAssetEl.textContent = preAsset
+        ? '更新包：' + preAsset.name + ' · ' + fmtBytes(preAsset.size)
+        : '未找到适用于当前平台的更新包';
+    }
+    const preBtn = UI.qs('#upd-pre-install');
+    preBtn.disabled = !data.packaged || !preAsset;
+    preBtn.textContent = data.packaged
+      ? '下载并安装预发布版（完成后自动重启）' : '源码运行不支持自动安装';
+  }
+}
+
+UI.qs('#upd-check').addEventListener('click', async function () {
+  const btn = this;
+  btn.disabled = true;
+  UI.status('#upd-status', 'info', '正在检查更新...');
+  const res = await UI.api('POST', '/api/update/check', {}, { silent: true });
+  btn.disabled = false;
+  if (!res.ok) {
+    UI.status('#upd-status', 'err', res.message || '检查更新失败');
+    return;
+  }
+  const d = res.data;
+  if (d.has_update) {
+    UI.status('#upd-status', 'ok', '发现新版本 ' + d.latest, '当前版本 ' + d.current);
+  } else {
+    UI.status('#upd-status', 'ok', '当前已是最新正式版（' + d.current + '）');
+  }
+  UI.qs('#upd-last-check').textContent = ' · 上次检查：' + fmtTime(Date.now() / 1000);
+  showRelease(d);
+});
+
+UI.qs('#upd-save').addEventListener('click', async function () {
+  const mirrors = UI.qs('#upd-mirrors').value.split('\n').map(function (s) { return s.trim(); }).filter(Boolean);
+  const res = await UI.api('PUT', '/api/update/settings', {
+    mode: UI.qs('#upd-mode').value,
+    mirrors: mirrors,
+    auto_check: UI.qs('#upd-auto').checked,
+  }, { silent: true });
+  if (res.ok) {
+    UI.status('#upd-status', 'ok', '更新设置已保存');
+    UI.qs('#upd-mirrors').value = (res.data.mirrors || []).join('\n');
+    UI.qs('#upd-auto').checked = !!res.data.auto_check;
+  } else {
+    UI.status('#upd-status', 'err', res.message || '保存失败');
+  }
+});
+
+UI.qs('#upd-install').addEventListener('click', async function () {
+  if (!upd.release || !upd.release.has_update || !upd.release.release) return;
+  const version = upd.release.release.tag || upd.release.latest;
+  if (!await UI.confirmDialog('将下载并安装 ' + version + '，程序会自动重启，当前页面会短暂断开。是否继续？', '安装更新')) return;
+  upd.target = 'stable';
+  upd.installStatus = '#upd-install-status';
+  const res = await UI.api('POST', '/api/update/start', { target: 'stable' }, { silent: true });
+  if (!res.ok) {
+    UI.status('#upd-install-status', 'err', res.message || '启动更新失败');
+    return;
+  }
+  UI.status('#upd-install-status', 'info', '已开始下载，请稍候...');
+  upd.installing = true;
+  startPolling();
+});
+
+UI.qs('#upd-pre-install').addEventListener('click', async function () {
+  if (!upd.release || !upd.release.has_prerelease || !upd.release.prerelease) return;
+  const version = upd.release.prerelease.tag || '';
+  if (!await UI.confirmDialog('将下载并安装预发布版本 ' + version + '，程序会自动重启，当前页面会短暂断开。是否继续？', '安装预发布版本')) return;
+  upd.target = 'prerelease';
+  upd.installStatus = '#upd-pre-status';
+  const res = await UI.api('POST', '/api/update/start', { target: 'prerelease' }, { silent: true });
+  if (!res.ok) {
+    UI.status('#upd-pre-status', 'err', res.message || '启动更新失败');
+    return;
+  }
+  UI.status('#upd-pre-status', 'info', '已开始下载，请稍候...');
+  upd.installing = true;
+  startPolling();
+});
+
+function startPolling() {
+  if (upd.timer) return;
+  upd.timer = setInterval(pollTask, 800);
+  pollTask();
+}
+
+async function pollTask() {
+  let res;
+  try {
+    res = await UI.api('GET', '/api/update/status', undefined, { silent: true });
+  } catch (e) {
+    if (upd.installing) {
+      clearInterval(upd.timer); upd.timer = null;
+      waitForRestart();
+    }
+    return;
+  }
+  if (!res || !res.ok) return;
+  if (upd.installing && upd.status && res.data.current !== upd.status.current) {
+    clearInterval(upd.timer); upd.timer = null;
+    window.location.reload();
+    return;
+  }
+  const task = res.data.task;
+  setProgress(task);
+  if (task.state === 'error') {
+    clearInterval(upd.timer); upd.timer = null;
+    upd.installing = false;
+    UI.status(upd.installStatus, 'err', task.message || '更新失败');
+  } else if (task.state === 'done') {
+    clearInterval(upd.timer); upd.timer = null;
+    upd.installing = false;
+    UI.status(upd.installStatus, 'ok', task.message || '更新完成');
+  } else if (task.state === 'restarting') {
+    clearInterval(upd.timer); upd.timer = null;
+    UI.status(upd.installStatus, 'info', '正在重启，页面将自动刷新...');
+    waitForRestart();
+  }
+}
+
+async function waitForRestart() {
+  for (let i = 0; i < 40; i++) {
+    await new Promise(function (r) { setTimeout(r, 1500); });
+    try {
+      const res = await fetch('/api/health', { cache: 'no-store' });
+      if (res.ok) { window.location.reload(); return; }
+    } catch (e) { }
+  }
+  UI.status(upd.installStatus, 'warn', '等待重启超时，请手动刷新页面或重新启动程序。');
+}
+
+loadStatus();
+</script>
+{% endblock %}

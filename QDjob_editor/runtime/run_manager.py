@@ -20,7 +20,7 @@ import time
 from core import web_config as wc
 
 SYSTEM = platform.system()
-RUN_STATE_FILE = ".qdjob_run.json"
+RUN_STATE_FILE = "run.json"
 _ACTIVE_PROC = None
 _ACTIVE_LOCK = threading.Lock()
 
@@ -109,7 +109,12 @@ def is_compiled():
 
 # ==================== 上一次运行进程清理（仅打包版启用）====================
 def _state_path():
-    return os.path.join(wc.get_workdir(), RUN_STATE_FILE)
+    return wc.state_path(RUN_STATE_FILE, ".qdjob_run.json")
+
+
+def run_state_path():
+    """当前/上次 QDjob 执行进程状态文件路径（供更新模块检查任务是否在运行）。"""
+    return _state_path()
 
 
 def _append_run_log(text):

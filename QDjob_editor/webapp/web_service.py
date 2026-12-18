@@ -263,7 +263,7 @@ def do_get_device(username=None):
 def do_load_device(username):
     device = wc.load_device(username)
     if not device:
-        return _err("暂无已保存的设备信息，请先使用手机验证码登录")
+        return _err("暂无已保存的设备信息，请先准备登录设备（推荐真实设备）")
     return _ok("", device)
 
 
@@ -286,7 +286,7 @@ def do_phone_sendcode(username, phone, device, session_key="", randstr="", ticke
     if not phone:
         return _err("请输入手机号")
     if not isinstance(device, dict):
-        return _err("设备信息缺失，请先获取随机设备信息")
+        return _err("设备信息缺失，请先准备登录设备（推荐真实设备）")
     inst = QDLogin_PhoneCode(phonenum=phone)
     if not inst.init_device_info(device):
         return _err("设备信息初始化失败")
@@ -303,7 +303,7 @@ def do_phone_verify(username, phone, device, session_key, code):
     if not phone or not code:
         return _err("手机号和验证码不能为空")
     if not isinstance(device, dict):
-        return _err("设备信息缺失，请先获取随机设备信息")
+        return _err("设备信息缺失，请先准备登录设备（推荐真实设备）")
     inst = QDLogin_PhoneCode(phonenum=phone)
     if not inst.init_device_info(device):
         return _err("设备信息初始化失败")
@@ -333,7 +333,7 @@ def do_password_login(username, account, password, session_key="", randstr="", t
         return _err("账号和密码不能为空")
     device = wc.load_device(username)
     if not device:
-        return _err("设备信息不存在，请先使用手机验证码登录成功后再使用密码登录")
+        return _err("设备信息不存在，请先准备登录设备（推荐真实设备）")
     inst = QDLogin_Password(account=account, password=password)
     if not inst.init_device_info(device):
         return _err("设备信息初始化失败")

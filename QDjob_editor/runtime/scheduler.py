@@ -18,7 +18,7 @@ from runtime import cron_manager, lifecycle, run_manager, webui_log
 from core import web_config as wc
 
 SYSTEM = platform.system()
-DISABLE_MARK = ".qdjob_schedule_disabled"
+DISABLE_MARK = "schedule_disabled"
 CHECK_INTERVAL = 20  # 秒，检查一次是否到点（保证同一分钟内必被命中）
 
 
@@ -89,7 +89,7 @@ def _write_expression(expr):
 
 
 def _disable_mark_path():
-    return os.path.join(wc.get_workdir(), DISABLE_MARK)
+    return wc.state_path(DISABLE_MARK, ".qdjob_schedule_disabled")
 
 
 def is_disabled():

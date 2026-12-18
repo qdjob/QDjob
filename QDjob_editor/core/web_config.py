@@ -107,6 +107,73 @@ def ensure_dirs():
             os.makedirs(d, exist_ok=True)
 
 
+# ==================== 程序内部状态目录 ====================
+STATE_DIR = ".qdjob"
+
+# 旧版本直接放在工作目录根下的内部状态文件 -> 新路径文件名
+LEGACY_STATE_FILES = {
+    "webui_state.json": ".qdjob_webui_state.json",
+    "run.json": ".qdjob_run.json",
+    "schedule_disabled": ".qdjob_schedule_disabled",
+    "secret_key": ".webui_secret_key",
+    "auth.json": ".webui_auth.json",
+    "update.json": ".qdjob_update.json",
+    "update_state.json": ".qdjob_update_state.json",
+}
+LEGACY_STATE_DIRS = {
+    "updates": ".updates",
+}
+
+
+def state_dir():
+    """程序内部状态目录（`.qdjob/`），不存在时自动创建。"""
+    path = _p(STATE_DIR)
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def _migrate_legacy_file(target, legacy_name):
+    legacy = _p(legacy_name)
+    if os.path.isfile(legacy) and not os.path.exists(target):
+        try:
+            os.replace(legacy, target)
+        except OSError:
+            pass
+
+
+def state_path(name, legacy_name=None):
+    """返回状态目录内的文件路径；可选自动迁移旧版本的同名文件。"""
+    with _LOCK:
+        target = os.path.join(state_dir(), name)
+        if legacy_name:
+            _migrate_legacy_file(target, legacy_name)
+        return target
+
+
+def state_subdir(name, legacy_name=None):
+    """返回状态目录内的子目录路径（自动创建）；可选迁移旧版本的目录。"""
+    with _LOCK:
+        target = os.path.join(state_dir(), name)
+        if legacy_name:
+            legacy = _p(legacy_name)
+            if os.path.isdir(legacy) and not os.path.exists(target):
+                try:
+                    os.replace(legacy, target)
+                except OSError:
+                    pass
+        os.makedirs(target, exist_ok=True)
+        return target
+
+
+def migrate_state():
+    """启动时把旧版本散落在工作目录根下的内部状态迁移到 `.qdjob/`。"""
+    with _LOCK:
+        for name, legacy_name in LEGACY_STATE_FILES.items():
+            state_path(name, legacy_name)
+        for name, legacy_name in LEGACY_STATE_DIRS.items():
+            state_subdir(name, legacy_name)
+
+
 def resolve_path(path):
     """把 config 中的相对路径解析为基于工作目录的绝对路径。"""
     if not path:

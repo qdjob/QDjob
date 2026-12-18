@@ -12,7 +12,7 @@ from push import *
 from logger import LoggerManager
 from logger import DEFAULT_LOG_RETENTION
 
-__version__ = 'v1.4.5'
+__version__ = 'v1.4.6'
 
 # 配置常量
 CONFIG_FILE = 'config.json'
@@ -1899,46 +1899,39 @@ class QidianClient:
             if not game_url or not taskid: 
                 logger.error("游戏中心任务未找到")
                 return {'status': 'failed', 'code': 10086, 'msg': '任务未找到'}
-            if type_gamejob == 1:
-                if 'qdgame://' in game_url:
-                    logger.info("游戏中心任务URL为跳转链接类型，转为https链接")
-                    # 将qdgame://替换为https://
-                    game_url = game_url.replace('qdgame://', 'https://')
-                    res_get_game_url = self.session.get(game_url, allow_redirects=False, timeout=REQUEST_TIMEOUT)
-                    game_url = res_get_game_url.headers.get('Location')
-                    logger.info(f"游戏中心任务URL转换结果: {game_url}")
-                    if not game_url:
-                        logger.error("游戏中心任务URL转换失败")
-                        return {'status': 'failed', 'code': 10086, 'msg': '任务未找到'}
-                    
-                match = re.search(r'partnerid=(\d+)', game_url)
-                if not match:
-                    logger.error("游戏中心任务URL错误")
-                    return {'status': 'failed', 'code': 10086, 'msg': '游戏中心任务URL错误'}
-                game_id = 201796
-                partnerid = match.group(1)
-            elif type_gamejob == 2:
-                # 如果qdgame://在game_url中，则使用正则匹配
-                if 'qdgame://' in game_url:
-                    logger.info("游戏中心任务URL为跳转链接类型，转为https链接")
-                    game_url = game_url.replace('qdgame://', 'https://')
-                    res_get_game_url = self.session.get(game_url, allow_redirects=False, timeout=REQUEST_TIMEOUT)
-                    game_url = res_get_game_url.headers.get('Location')
-                    logger.info(f"游戏中心任务URL转换结果: {game_url}")
-                    if not game_url:
-                        logger.error("游戏中心任务URL转换失败")
-                        return {'status': 'failed', 'code': 10086, 'msg': '游戏中心任务URL转换失败'}
-
-                match = re.search(r'/game/(\d+).*?partnerid=(\d+)', game_url)
-                if not match:
-                    logger.error("游戏中心任务URL错误")
-                    return {'status': 'failed', 'code': 10086, 'msg': '游戏中心任务URL错误'}
-                game_id = match.group(1)
-                partnerid = match.group(2)
-                
-            else:
+            if type_gamejob not in (1, 2):
                 logger.error(f"游戏中心任务类型异常: {type_gamejob}")
                 return {'status': 'error', 'error': '游戏中心任务类型异常', 'msg': '游戏中心任务类型异常'}
+
+            game_url = (game_url or "").strip()
+            # 兼容 qdgame:// 与 QDReader:// 两种跳转链接
+            scheme_match = re.match(r'^(?:qdgame|qdreader)://', game_url, re.IGNORECASE)
+            if scheme_match:
+                logger.info("游戏中心任务URL为跳转链接类型，转为https链接")
+                game_url = 'https://' + game_url[scheme_match.end():]
+                res_get_game_url = self.session.get(game_url, allow_redirects=False, timeout=REQUEST_TIMEOUT)
+                game_url = res_get_game_url.headers.get('Location')
+                logger.info(f"游戏中心任务URL转换结果: {game_url}")
+                if not game_url:
+                    logger.error("游戏中心任务URL转换失败")
+                    return {'status': 'failed', 'code': 10086, 'msg': '游戏中心任务URL转换失败'}
+
+            # partnerid 参数大小写不敏感（partnerid / partnerId）
+            partner_match = re.search(r'partnerid=(\d+)', game_url, re.IGNORECASE)
+            if not partner_match:
+                logger.error("游戏中心任务URL错误")
+                return {'status': 'failed', 'code': 10086, 'msg': '游戏中心任务URL错误'}
+            partnerid = partner_match.group(1)
+
+            # 新格式 /game/region/6?partnerId=xxx 会进入游戏中心由用户自行选择游戏，
+            # 无法从链接提取 game_id，此时回退到此前的默认游戏 ID。
+            game_match = re.search(r'/game/(\d+)(?:[/?#]|$)', game_url)
+            if game_match:
+                game_id = game_match.group(1)
+            else:
+                game_id = 201796
+                logger.info(f"游戏中心任务URL未包含 game_id，使用默认游戏ID: {game_id}")
+
             game_url = f"https://qdgame.qidian.com/game/{game_id}?partnerid={partnerid}"
             logger.info(f"游戏中心任务URL: {game_url}")
             url_track = 'https://lygame.qidian.com/home/statistic/track'
@@ -2230,54 +2223,6 @@ class QidianClient:
 
             logger.info(f"书籍[{book_id}]共有 {len(chapters)} 章")
 
-            # 3.1 获取未购买章节，构造可上报章节池：
-            #     可上报 = 全部章节 - 未购买收费章节
-            #     免费章节天然不在未购买列表中；已购收费章节也不在；未购收费章节会被排除。
-            #     这样无论章节列表来自小程序还是安卓回退，过滤规则都一致。
-            #     chapterVip 在生成记录时按 isVip（APP 的 V / 小程序的 vS）单独设置。
-            unbought_chapters = self.get_unbought_chapters(book_id)
-            if unbought_chapters is None:
-                logger.error(f"书籍[{book_id}]未购买章节获取失败，为避免上报未购买章节，本次任务取消")
-                return {'status': 'failed', 'msg': '获取未购买章节失败，已取消上报'}
-
-            reportable_chapters = []
-            free_count = 0
-            purchased_paid_count = 0
-            unknown_paid_count = 0
-            unbought_in_list = 0
-            for chapter in chapters:
-                chapter_id = chapter.get('chapterid')
-                if chapter_id is None:
-                    continue
-                try:
-                    if int(chapter_id) <= 0:
-                        # 版权信息、卷首等特殊章节，上报无意义
-                        continue
-                except (TypeError, ValueError):
-                    pass
-                if str(chapter_id) in unbought_chapters:
-                    unbought_in_list += 1
-                    continue
-                reportable_chapters.append(chapter)
-                is_paid = chapter.get('isPaid')
-                if is_paid is False:
-                    free_count += 1
-                elif is_paid is True:
-                    purchased_paid_count += 1
-                else:
-                    # 安卓回退的章节列表没有 sS，但“不在未购买列表”已足以判定可上报
-                    unknown_paid_count += 1
-
-            total_chapters = len(reportable_chapters)
-            logger.info(
-                f"书籍[{book_id}]共 {len(chapters)} 章：可上报 {total_chapters} 章"
-                f"（免费 {free_count} 章，已购收费 {purchased_paid_count} 章，收费状态未知 {unknown_paid_count} 章），"
-                f"排除未购收费 {unbought_in_list} 章（接口共返回 {len(unbought_chapters)} 个未购章节）"
-            )
-            if total_chapters == 0:
-                logger.error(f"书籍[{book_id}]没有可上报的免费或已购收费章节")
-                return {'status': 'failed', 'msg': '没有可上报的免费或已购收费章节'}
-
             # 4. 随机生成阅读时长（分钟），累加直到达到或超过总时长
             durations = []
             accumulated = 0
@@ -2289,20 +2234,87 @@ class QidianClient:
             N = len(durations)
             logger.info(f"需要上报 {N} 章，总时长 {accumulated} 分钟（目标 {total_dur} 分钟）")
 
-            # 5. 检查章节数量是否足够
+            # 过滤掉版权信息、卷首等特殊章节（chapterid 非正整数）
+            valid_chapters = []
+            for chapter in chapters:
+                chapter_id = chapter.get('chapterid')
+                if chapter_id is None:
+                    continue
+                try:
+                    if int(chapter_id) <= 0:
+                        continue
+                except (TypeError, ValueError):
+                    pass
+                valid_chapters.append(chapter)
+
+            # 5. 获取未购买章节，构造可上报章节池：
+            #     可上报 = 全部章节 - 未购买收费章节
+            #     免费章节天然不在未购买列表中；已购收费章节也不在；未购收费章节会被排除。
+            #     这样无论章节列表来自小程序还是安卓回退，过滤规则都一致。
+            #     chapterVip 在生成记录时按 isVip（APP 的 V / 小程序的 vS）单独设置。
+            unbought_chapters = self.get_unbought_chapters(book_id)
+            fallback_to_first = unbought_chapters is None
+            if fallback_to_first:
+                # 未购买章节接口失败时不再取消任务，直接使用最前面的 N 章；
+                # 即使其中包含未购买章节，也只会导致上报无效，不影响任务继续执行。
+                logger.warning(
+                    f"书籍[{book_id}]未购买章节获取失败，"
+                    f"将使用全部章节最前面的 {N} 章进行上报（可能包含未购买章节）"
+                )
+                reportable_chapters = valid_chapters
+            else:
+                reportable_chapters = []
+                free_count = 0
+                purchased_paid_count = 0
+                unknown_paid_count = 0
+                unbought_in_list = 0
+                for chapter in valid_chapters:
+                    chapter_id = chapter.get('chapterid')
+                    if str(chapter_id) in unbought_chapters:
+                        unbought_in_list += 1
+                        continue
+                    reportable_chapters.append(chapter)
+                    is_paid = chapter.get('isPaid')
+                    if is_paid is False:
+                        free_count += 1
+                    elif is_paid is True:
+                        purchased_paid_count += 1
+                    else:
+                        # 安卓回退的章节列表没有 sS，但“不在未购买列表”已足以判定可上报
+                        unknown_paid_count += 1
+                logger.info(
+                    f"书籍[{book_id}]共 {len(chapters)} 章：可上报 {len(reportable_chapters)} 章"
+                    f"（免费 {free_count} 章，已购收费 {purchased_paid_count} 章，收费状态未知 {unknown_paid_count} 章），"
+                    f"排除未购收费 {unbought_in_list} 章（接口共返回 {len(unbought_chapters)} 个未购章节）"
+                )
+
+            total_chapters = len(reportable_chapters)
+            if not fallback_to_first and total_chapters == 0:
+                logger.error(f"书籍[{book_id}]没有可上报的免费或已购收费章节")
+                return {'status': 'failed', 'msg': '没有可上报的免费或已购收费章节'}
+
+            # 6. 检查章节数量是否足够
             if total_chapters < N:
                 logger.error(f"书籍[{book_id}]可上报章节数不足（需要 {N} 章，实际 {total_chapters} 章）")
                 return {'status': 'failed', 'msg': '可上报章节数不足'}
 
-            # 6. 在可上报章节池中随机选取连续 N 章
-            start_idx = random.randint(0, total_chapters - N)
-            selected_chapters = reportable_chapters[start_idx:start_idx + N]
-            logger.info(
-                f"选取章节: {selected_chapters[0]['chapterid']} ~ {selected_chapters[-1]['chapterid']}"
-                f"（可上报列表第 {start_idx+1} ~ {start_idx+N} 章）"
-            )
+            # 7. 选取连续 N 章：正常情况下在可上报章节池中随机选；
+            #    未购买章节获取失败时回退为全部章节最前面的 N 章
+            if fallback_to_first:
+                selected_chapters = reportable_chapters[:N]
+                logger.info(
+                    f"回退选取章节: {selected_chapters[0]['chapterid']} ~ {selected_chapters[-1]['chapterid']}"
+                    f"（全部章节第 1 ~ {N} 章）"
+                )
+            else:
+                start_idx = random.randint(0, total_chapters - N)
+                selected_chapters = reportable_chapters[start_idx:start_idx + N]
+                logger.info(
+                    f"选取章节: {selected_chapters[0]['chapterid']} ~ {selected_chapters[-1]['chapterid']}"
+                    f"（可上报列表第 {start_idx+1} ~ {start_idx+N} 章）"
+                )
 
-            # 7. 生成时间戳（毫秒），最后一章结束时间为当前时间减去随机偏移（1~5秒）
+            # 8. 生成时间戳（毫秒），最后一章结束时间为当前时间减去随机偏移（1~5秒）
             now_ms = int(time.time() * 1000)
             final_end = now_ms - random.randint(1000, 5000)
 
@@ -2343,7 +2355,7 @@ class QidianClient:
             # 由于是从后向前生成，实际记录顺序是反的（最后一章在前），但接口不要求顺序，所以无需反转
             logger.info(f"生成 {len(chapter_Info)} 条阅读记录，共计{full_read_time:.2f}分钟，准备上报")
 
-            # 8. 调用 utils 中的上报函数
+            # 9. 调用 utils 中的上报函数
             success = self.do_readtime_report(chapter_Info=chapter_Info)
 
             if success:

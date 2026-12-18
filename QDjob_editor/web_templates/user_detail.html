@@ -83,13 +83,13 @@
 
   <!-- 登录设备（统一入口：来源 + 版本 + 准备 + 查看/编辑） -->
   <div class="card">
-    <div class="card-title">🧬 登录设备 <span class="hint">真机设备可降低风控</span></div>
-    <p class="help muted">下方「手机验证码登录 / 账号密码登录」会使用这里准备的设备；「手动填写 Cookies」不受影响。</p>
+    <div class="card-title">🧬 登录设备 <span class="hint">真实设备更稳</span></div>
+    <p class="help muted">下方「手机验证码登录 / 账号密码登录」会使用这里准备的设备。<strong>随机生成设备也能登录，但可能触发账号风险并限制任务执行</strong>，推荐先在「真实设备」页导入真机抓包设备并在此选择；「手动填写 Cookies」不受影响。</p>
     <div class="grid cols-2">
       <div class="field">
         <label>设备来源</label>
         <select id="dev-source">
-          <option value="">随机生成设备</option>
+          <option value="">随机生成设备（可能触发风控）</option>
         </select>
       </div>
       <div class="field">
@@ -114,10 +114,10 @@
     </details>
   </div>
 
-  <!-- 手机验证码登录：受风控影响，仍可正常使用 -->
+  <!-- 手机验证码登录：需使用真实设备，登录功能可用 -->
   <div class="card">
-    <div class="card-title">📱 手机验证码登录 <span class="tag warn">暂不可用</span></div>
-    <p class="help muted">受风控策略影响，该方式成功率不稳定：<strong>登录流程本身可正常执行</strong>，但登录成功后获取的 cookies 可能无法访问部分接口（大部分接口仍可用）。如遇问题，请改用上方“手动填写 Cookies”。</p>
+    <div class="card-title">📱 手机验证码登录 <span class="tag ok">推荐真实设备</span></div>
+    <p class="help muted"><strong>登录功能可用；使用随机生成设备可能触发账号风险并限制任务执行，推荐使用真实设备。</strong>请先在「真实设备」页导入真机抓包设备，再在上方「登录设备」中选择该设备并点击「准备登录设备」。如遇问题，可改用上方“手动填写 Cookies”。</p>
     <div class="grid cols-2">
       <div class="field"><label>手机号</label><input type="text" id="phone" placeholder="请输入手机号"></div>
       <div class="field"><label>验证码</label><input type="text" id="phone-code" placeholder="收到的短信验证码"></div>
@@ -129,10 +129,10 @@
     <div id="phone-status"></div>
   </div>
 
-  <!-- 账号密码登录：受风控影响，仍可正常使用 -->
+  <!-- 账号密码登录：需使用真实设备，登录功能可用 -->
   <div class="card">
-    <div class="card-title">🔑 账号密码登录 <span class="tag warn">暂不可用</span></div>
-    <p class="help muted">受风控策略影响，该方式成功率不稳定：流程可正常执行，但登录成功后获取的 cookies 可能无法访问部分接口（大部分接口仍可用）。本方式需先通过手机验证码登录生成设备信息。如遇问题，请改用“手动填写 Cookies”。</p>
+    <div class="card-title">🔑 账号密码登录 <span class="tag ok">推荐真实设备</span></div>
+    <p class="help muted"><strong>登录功能可用；使用随机生成设备可能触发账号风险并限制任务执行，推荐使用真实设备。</strong>请先在「真实设备」页导入真机抓包设备，在上方「登录设备」中选择该设备与软件版本并点击「准备登录设备」，再使用本方式登录。如遇问题，可改用上方“手动填写 Cookies”。</p>
     <div class="grid cols-2">
       <div class="field"><label>账号</label><input type="text" id="acc-account"></div>
       <div class="field"><label>密码</label><input type="password" id="acc-password"></div>
@@ -185,13 +185,19 @@
       <button class="btn" id="r-chapters">获取章节列表</button>
     </div>
     <div class="field mt-8">
-      <label>章节列表（可多选）</label>
+      <label>章节列表（可多选，手动选择不受购买状态限制）</label>
       <div class="table-list">
         <table class="data">
-          <thead><tr><th style="width:40px"><input type="checkbox" id="chk-all"></th><th>章节名称</th><th>章节ID</th></tr></thead>
-          <tbody id="chapter-tbody"><tr><td colspan="3" class="muted">请先获取章节列表</td></tr></tbody>
+          <thead><tr><th style="width:40px"><input type="checkbox" id="chk-all"></th><th>章节名称</th><th>章节ID</th><th style="width:90px">章节状态</th></tr></thead>
+          <tbody id="chapter-tbody"><tr><td colspan="4" class="muted">请先获取章节列表</td></tr></tbody>
         </table>
       </div>
+    </div>
+    <div class="row mt-8">
+      <label class="muted">随机选择数量</label>
+      <input type="number" id="r-random-count" value="20" min="1" style="max-width:100px">
+      <button class="btn" id="r-random">随机选择可上报章节</button>
+      <span class="hint" id="r-purchase-hint"></span>
     </div>
     <div class="grid cols-3">
       <div class="field"><label>每章最短(分钟)</label><input type="number" id="r-min" value="5" min="1"></div>
@@ -225,6 +231,8 @@ let currentUser = null;
 let deviceInfo = null;
 let records = [];
 let chapters = [];
+let purchaseChecked = false;
+let paidKnown = false;
 
 // ---------- Tab 切换 ----------
 UI.qsa('.tab').forEach(function (tab) {
@@ -366,7 +374,7 @@ function afterLoginSuccess(statusSel, message) {
 UI.qs('#send-code').addEventListener('click', async function () {
   const phone = UI.qs('#phone').value.trim();
   if (!phone) { UI.toast('请输入手机号', 'warn'); return; }
-  if (!deviceInfo) { UI.toast('请先点击“获取随机设备信息”', 'warn'); return; }
+  if (!deviceInfo) { UI.toast('请先在上方准备登录设备', 'warn'); return; }
   const btn = UI.qs('#send-code');
   btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>';
   let res = await UI.api('POST', '/api/login/phone/sendcode', {
@@ -398,7 +406,7 @@ UI.qs('#phone-login').addEventListener('click', async function () {
   if (!phone || !code) { UI.toast('请填写手机号与验证码', 'warn'); return; }
   if (!deviceInfo) {
     const d = await UI.api('GET', '/api/login/device/' + encodeURIComponent(USERNAME), undefined, { silent: true });
-    if (d.ok) deviceInfo = d.data; else { UI.toast('缺少设备信息', 'err'); return; }
+    if (d.ok) deviceInfo = d.data; else { UI.toast('缺少设备信息，请先准备登录设备', 'err'); return; }
   }
   const btn = UI.qs('#phone-login');
   btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> 登录中';
@@ -521,7 +529,7 @@ function versionOptionValue(v) {
 function renderSourceOptions() {
   const sel = UI.qs('#dev-source');
   const cur = sel.value;
-  sel.innerHTML = '<option value="">随机生成设备</option>' + deviceList.map(function (d) {
+  sel.innerHTML = '<option value="">随机生成设备（可能触发风控）</option>' + deviceList.map(function (d) {
     return '<option value="' + UI.escapeHtml(d.name) + '">' + UI.escapeHtml(d.name) +
       '（' + UI.escapeHtml(d.brand || '?') + ' ' + UI.escapeHtml(d.model || '?') + '）</option>';
   }).join('');
@@ -589,9 +597,10 @@ UI.qs('#dev-prepare').addEventListener('click', async function () {
     const res = await UI.api('POST', '/api/login/device', { username: USERNAME });
     if (res.ok) {
       deviceInfo = res.data;
-      UI.status('#dev-status', 'ok', '当前登录设备：随机生成');
+      UI.status('#dev-status', 'warn', '当前登录设备：随机生成',
+        '随机设备也能登录，但可能触发账号风险并限制任务执行，推荐使用真实设备。');
       UI.qs('#d-device').value = JSON.stringify(deviceInfo, null, 2);
-      UI.toast('已生成随机设备信息', 'ok');
+      UI.toast('已生成随机设备信息（可能触发风控）', 'warn');
     }
     return;
   }
@@ -752,16 +761,71 @@ document.addEventListener('click', async function (e) {
 // ==================== 阅读上报 ====================
 function renderChapters() {
   const tbody = UI.qs('#chapter-tbody');
+  const hint = UI.qs('#r-purchase-hint');
   if (!chapters.length) {
-    tbody.innerHTML = '<tr><td colspan="3" class="muted">暂无章节</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="4" class="muted">暂无章节</td></tr>';
+    if (hint) hint.textContent = '';
     return;
   }
   tbody.innerHTML = chapters.map(function (c, i) {
+    let status;
+    if (c.purchased === false) status = '<span class="tag mute">未购</span>';
+    else if (c.isPaid === false) {
+      status = c.isVip === true
+        ? '<span class="tag info">VIP免费</span>'
+        : '<span class="tag info">免费</span>';
+    }
+    else if (c.purchased === true) status = '<span class="tag ok">已购</span>';
+    else if (c.reportable === true) status = '<span class="tag warn">可上报</span>';
+    else status = '<span class="tag warn">未知</span>';
     return '<tr><td><input type="checkbox" class="chk-chapter" data-idx="' + i + '"></td>' +
       '<td>' + UI.escapeHtml(c.chapterName || '') + '</td>' +
-      '<td>' + UI.escapeHtml(c.chapterid) + '</td></tr>';
+      '<td>' + UI.escapeHtml(c.chapterid) + '</td>' +
+      '<td>' + status + '</td></tr>';
   }).join('');
+  if (hint) {
+    if (purchaseChecked && paidKnown) {
+      const free = chapters.filter(function (c) { return c.isPaid === false; }).length;
+      const bought = chapters.filter(function (c) { return c.purchased === true; }).length;
+      const unbought = chapters.filter(function (c) { return c.purchased === false; }).length;
+      hint.textContent = '免费 ' + free + ' 章 / 已购收费 ' + bought + ' 章 / 未购收费 ' + unbought +
+        ' 章，随机选择从免费 + 已购收费章节中抽取';
+    } else if (purchaseChecked) {
+      const reportable = chapters.filter(function (c) { return c.reportable === true; }).length;
+      const unbought = chapters.filter(function (c) { return c.purchased === false; }).length;
+      hint.textContent = '可上报 ' + reportable + ' 章 / 未购收费 ' + unbought +
+        ' 章（免费/收费细分未知），随机选择从可上报章节中抽取';
+    } else {
+      hint.textContent = '购买状态未知，随机选择仅使用免费章节；仍可手动勾选任意章节上报';
+    }
+  }
 }
+
+// 随机选择：可上报章节（免费 + 已购收费），并且保持连续（与批处理逻辑一致）
+UI.qs('#r-random').addEventListener('click', function () {
+  if (!chapters.length) { UI.toast('请先获取章节列表', 'warn'); return; }
+  const candidateIdxs = [];
+  chapters.forEach(function (c, i) {
+    if (purchaseChecked) {
+      if (c.reportable === true) candidateIdxs.push(i);
+    } else if (c.isPaid === false) {
+      candidateIdxs.push(i);
+    }
+  });
+  if (!candidateIdxs.length) { UI.toast('该书没有可上报的章节', 'warn'); return; }
+  let count = parseInt(UI.qs('#r-random-count').value, 10) || 1;
+  if (count < 1) count = 1;
+  if (count > candidateIdxs.length) count = candidateIdxs.length;
+  const start = Math.floor(Math.random() * (candidateIdxs.length - count + 1));
+  UI.qsa('#chapter-tbody .chk-chapter').forEach(function (c) { c.checked = false; });
+  for (let k = start; k < start + count; k++) {
+    const idx = candidateIdxs[k];
+    const box = UI.qs('#chapter-tbody .chk-chapter[data-idx="' + idx + '"]');
+    if (box) box.checked = true;
+  }
+  const suffix = purchaseChecked ? '' : '（购买状态未知，仅免费章节）';
+  UI.toast('已随机选择 ' + count + ' 个可上报章节' + suffix, purchaseChecked ? 'ok' : 'warn');
+});
 
 UI.qs('#chk-all').addEventListener('change', function () {
   const checked = UI.qs('#chk-all').checked;
@@ -792,21 +856,26 @@ UI.qs('#r-chapters').addEventListener('click', async function () {
   if (!bookid) { UI.toast('请填写书籍ID', 'warn'); return; }
   const btn = UI.qs('#r-chapters');
   btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>';
-  const res = await UI.api('GET', '/api/readtime/chapters?bookid=' + encodeURIComponent(bookid));
+  const res = await UI.api('GET', '/api/readtime/chapters?bookid=' + encodeURIComponent(bookid) +
+    '&username=' + encodeURIComponent(USERNAME));
   btn.disabled = false; btn.textContent = '获取章节列表';
   if (!res.ok) return;
-  chapters = res.data;
+  chapters = (res.data && res.data.chapters) || [];
+  purchaseChecked = !!(res.data && res.data.purchase_checked);
+  paidKnown = !!(res.data && res.data.paid_known);
   renderChapters();
-  UI.toast('已获取 ' + chapters.length + ' 个章节', 'ok');
+  UI.toast(res.message || ('已获取 ' + chapters.length + ' 个章节'), purchaseChecked ? 'ok' : 'warn');
 });
 
 UI.qs('#r-build').addEventListener('click', async function () {
   const bookid = UI.qs('#r-bookid').value.trim();
-  const ids = UI.qsa('#chapter-tbody .chk-chapter').filter(function (c) { return c.checked; })
-    .map(function (c) { return chapters[parseInt(c.dataset.idx, 10)].chapterid; });
-  if (!ids.length) { UI.toast('请选择章节', 'warn'); return; }
+  const selected = UI.qsa('#chapter-tbody .chk-chapter').filter(function (c) { return c.checked; })
+    .map(function (c) { return chapters[parseInt(c.dataset.idx, 10)]; });
+  if (!selected.length) { UI.toast('请选择章节', 'warn'); return; }
+  const ids = selected.map(function (c) { return c.chapterid; });
+  const vips = selected.map(function (c) { return c.isVip === true ? 1 : 0; });
   const res = await UI.api('POST', '/api/readtime/build', {
-    bookid: bookid, chapter_ids: ids,
+    bookid: bookid, chapter_ids: ids, chapter_vips: vips,
     min_dur: parseInt(UI.qs('#r-min').value, 10) || 5,
     max_dur: parseInt(UI.qs('#r-max').value, 10) || 10,
     final_end: UI.qs('#r-end').value.trim(),

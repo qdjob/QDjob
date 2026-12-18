@@ -30,8 +30,9 @@ from core import web_config as wc
 
 SYSTEM = platform.system()
 
-STATE_FILE = ".qdjob_webui_state.json"
-LOCK_FILE = ".qdjob_webui.lock"
+STATE_FILE = "webui_state.json"
+LOCK_FILE = "webui.lock"
+LEGACY_LOCK_FILE = ".qdjob_webui.lock"
 HEALTH_PATH = "/api/health"
 CONTROL_HEADER = "X-QDjob-Control"
 APP_ID = "qdjob-webui"
@@ -79,11 +80,12 @@ def _p(name):
 
 
 def state_path():
-    return _p(STATE_FILE)
+    return wc.state_path(STATE_FILE, ".qdjob_webui_state.json")
 
 
 def lock_path():
-    return _p(LOCK_FILE)
+    return wc.state_path(LOCK_FILE)
+
 
 
 # ==================== 运行状态文件 ====================
@@ -209,18 +211,49 @@ class InstanceGuard:
         except Exception:  # noqa: BLE001
             return False
 
+    def _lock_file(self, path):
+        import fcntl
+
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            return None
+        return fd
+
+    def _new_lock_path(self):
+        try:
+            if os.path.abspath(self._path) == os.path.abspath(wc.get_workdir()):
+                return wc.state_path(LOCK_FILE)
+        except Exception:  # noqa: BLE001
+            pass
+        directory = os.path.join(self._path, wc.STATE_DIR)
+        os.makedirs(directory, exist_ok=True)
+        return os.path.join(directory, LOCK_FILE)
+
     def _try_posix(self):
         try:
-            import fcntl
-
-            fd = os.open(
-                os.path.join(self._path, LOCK_FILE), os.O_RDWR | os.O_CREAT, 0o600
-            )
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                os.close(fd)
+            # 新锁文件位于 .qdjob/ 内
+            fd = self._lock_file(self._new_lock_path())
+            if fd is None:
                 return False
+            # 兼容旧版本仍使用根目录锁文件的情况：旧进程还在时不能启动新实例。
+            legacy_path = os.path.join(self._path, LEGACY_LOCK_FILE)
+            if os.path.exists(legacy_path):
+                legacy_fd = self._lock_file(legacy_path)
+                if legacy_fd is None:
+                    os.close(fd)
+                    return False
+                # 旧进程已退出：删除旧锁文件，避免继续散落在根目录
+                try:
+                    os.remove(legacy_path)
+                except OSError:
+                    pass
+                try:
+                    os.close(legacy_fd)
+                except OSError:
+                    pass
             self._fd = fd
             return True
         except Exception:  # noqa: BLE001

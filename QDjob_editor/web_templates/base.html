@@ -5,13 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <meta name="csrf-token" content="{{ csrf_token }}">
   <title>{% block title %}QDjob 配置编辑器{% endblock %}</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v={{ asset_version }}">
   <script>
     // 全局配置
     window.APP = {
       csrfToken: "{{ csrf_token }}",
       version: "{{ version }}",
-      author: "{{ author }}"
+      author: "{{ author }}",
+      updateNotification: {{ update_notification|tojson }}
     };
     // 尽早应用主题，避免闪烁
     (function () {
@@ -40,6 +41,7 @@
         <a class="nav-item {{ 'active' if active == 'devices' else '' }}" href="{{ url_for('page_devices') }}"><span>📱</span>真实设备</a>
         <a class="nav-item {{ 'active' if active == 'run' else '' }}" href="{{ url_for('page_run') }}"><span>▶️</span>任务执行</a>
         <a class="nav-item {{ 'active' if active == 'logs' else '' }}" href="{{ url_for('page_logs') }}"><span>📄</span>日志</a>
+        <a class="nav-item {{ 'active' if active == 'update' else '' }}" href="{{ url_for('page_update') }}"><span>🔄</span>更新{% if update_notification.available %}<span class="update-dot" title="有新版本可用"></span>{% endif %}</a>
         <a class="nav-item {{ 'active' if active == 'about' else '' }}" href="{{ url_for('page_about') }}"><span>ℹ️</span>关于</a>
       </nav>
       <div class="sidebar-footer">
@@ -61,7 +63,7 @@
   <div class="toast-container" id="toast-container"></div>
   <div class="modal-root" id="modal-root"></div>
 
-  <script src="{{ url_for('static', filename='app.js') }}"></script>
+  <script src="{{ url_for('static', filename='app.js') }}?v={{ asset_version }}"></script>
   {% block scripts %}{% endblock %}
 </body>
 </html>

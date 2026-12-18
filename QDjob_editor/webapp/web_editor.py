@@ -74,7 +74,7 @@ def _resource_dir(name):
 
 def _load_secret_key(workdir):
     """持久化会话密钥，保证重启后会话仍有效。"""
-    path = os.path.join(workdir, ".webui_secret_key")
+    path = wc.state_path("secret_key", ".webui_secret_key")
     try:
         if os.path.exists(path):
             with open(path, "r", encoding="utf-8") as f:
@@ -98,6 +98,7 @@ def create_app(workdir=None, password=None):
         wc.set_workdir(workdir)
     workdir = wc.get_workdir()
     wc.ensure_dirs()
+    wc.migrate_state()
 
     # 启动时把静态资源与模板读入内存：单文件 exe 的临时解包目录被系统清理后，
     # 页面仍然能正常加载 CSS/JS，不会退化成「只有文字的裸页面」。
@@ -220,18 +221,28 @@ def create_app(workdir=None, password=None):
     # -------------------- 模板上下文 --------------------
     @app.context_processor
     def _inject():
+        try:
+            update_notification = update_manager.notification()
+        except Exception:  # noqa: BLE001
+            update_notification = {
+                "available": False, "popup": False, "release": None,
+                "prerelease": None, "has_prerelease": False,
+            }
         return {
             "version": app_info.VERSION,
             "asset_version": app.config.get("ASSET_VERSION", app_info.VERSION),
             "author": app_info.AUTHOR,
             "project": app_info.PROJECT,
             "csrf_token": session.get("csrf_token", ""),
+            "update_notification": update_notification,
         }
 
     _register_pages(app, _get_csrf_token, _password_required)
     _register_api(app, _password_required, _verify_password)
     # 定时由 WebUI 进程自身负责（源码/打包/Docker 行为一致）
     scheduler.start_auto_scheduler()
+    # 每日自动检查更新（在后台线程中按需执行，可在更新页开关）
+    update_manager.start_auto_checker()
     return app
 
 
@@ -825,11 +836,22 @@ def _register_api(app, password_required, verify_password):
 
     @app.route("/api/update/start", methods=["POST"])
     def api_update_start():
+        data = body()
+        target = data.get("target") or "stable"
         try:
-            update_manager.start_update()
+            update_manager.start_update(target=target)
         except update_manager.UpdateError as e:
             return resp({"ok": False, "message": str(e), "data": None})
         return resp({"ok": True, "message": "已开始下载更新", "data": update_manager.status()})
+
+    @app.route("/api/update/dismiss", methods=["POST"])
+    def api_update_dismiss():
+        data = body()
+        try:
+            result = update_manager.dismiss_update(data.get("version") or "")
+        except update_manager.UpdateError as e:
+            return resp({"ok": False, "message": str(e), "data": None})
+        return resp({"ok": True, "message": "", "data": result})
 
     # -------------------- 日志 --------------------
     @app.route("/api/logs")

@@ -113,6 +113,10 @@ a:hover { text-decoration: underline; }
 }
 .nav-item:hover { background: var(--surface-2); text-decoration: none; }
 .nav-item.active { background: var(--primary-soft); color: var(--primary); font-weight: 600; }
+.update-dot {
+  width: 8px; height: 8px; border-radius: 50%; margin-left: auto; flex: 0 0 auto;
+  background: var(--danger); box-shadow: 0 0 0 2px var(--surface);
+}
 .sidebar-footer {
   margin-top: auto; padding: 10px 12px; color: var(--text-muted);
   font-size: 12px; border-top: 1px solid var(--border);
@@ -318,5 +322,78 @@ pre.log-view {
   .btn-row { flex-direction: column; }
   .modal-actions { flex-direction: column-reverse; }
 }
+
+/* ===================== 在线更新 ===================== */
+.progress {
+  height: 10px;
+  background: var(--surface-2);
+  border-radius: 999px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+}
+.progress > div {
+  height: 100%;
+  width: 0;
+  background: var(--primary);
+  border-radius: 999px;
+  transition: width .25s ease;
+}
+.release-notes {
+  white-space: normal;
+  word-break: break-word;
+  max-height: 320px;
+  overflow: auto;
+  margin: 10px 0 0;
+  padding: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--text);
+}
+/* Release 说明中的 Markdown 渲染样式 */
+.md-body > :first-child { margin-top: 0; }
+.md-body > :last-child { margin-bottom: 0; }
+.md-body p { margin: 0 0 10px; }
+.md-body h1, .md-body h2, .md-body h3,
+.md-body h4, .md-body h5, .md-body h6 {
+  margin: 14px 0 8px; line-height: 1.4; font-weight: 700;
+}
+.md-body h1 { font-size: 19px; }
+.md-body h2 { font-size: 17px; }
+.md-body h3 { font-size: 15px; }
+.md-body h4, .md-body h5, .md-body h6 { font-size: 14px; }
+.md-body ul, .md-body ol { margin: 0 0 10px; padding-left: 22px; }
+.md-body li { margin: 3px 0; }
+.md-body a { color: var(--primary); text-decoration: underline; word-break: break-all; }
+.md-body code {
+  padding: 1px 5px; border-radius: 5px; background: var(--surface);
+  border: 1px solid var(--border); font-size: 12.5px;
+  font-family: ui-monospace, "SFMono-Regular", Consolas, monospace;
+}
+.md-body pre {
+  margin: 0 0 10px; padding: 10px; overflow: auto; border-radius: 8px;
+  background: var(--surface); border: 1px solid var(--border); white-space: pre;
+}
+.md-body pre code { padding: 0; border: none; background: transparent; }
+.md-body blockquote {
+  margin: 0 0 10px; padding: 4px 12px; border-left: 3px solid var(--border);
+  color: var(--text-muted);
+}
+.md-body hr { border: none; border-top: 1px solid var(--border); margin: 12px 0; }
+.md-body img { max-width: 100%; height: auto; border-radius: 6px; }
+.md-body .md-table-wrap { overflow-x: auto; margin: 0 0 10px; }
+.md-body table.md-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.md-body table.md-table th, .md-body table.md-table td {
+  border: 1px solid var(--border); padding: 6px 9px; text-align: left;
+}
+.md-body table.md-table th { background: var(--surface); font-weight: 700; }
+
+.update-popup-head { display: flex; align-items: flex-start; gap: 12px; }
+.update-popup-head > div { flex: 1; min-width: 0; }
+.update-popup-head h3 { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.update-popup-head .icon-btn { flex: 0 0 auto; }
+.update-popup-meta { font-size: 12.5px; margin-top: 2px; }
 
 
